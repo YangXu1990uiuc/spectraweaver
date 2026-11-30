@@ -3,9 +3,10 @@
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
 import { describe, expect, test } from "bun:test";
-import type { AgentStatus, BoardTask, SessionView } from "../src/common/protocol.ts";
+import type { AgentStatus, BoardTask, SessionView, TabView } from "../src/common/protocol.ts";
 import { boardName, stalledTasks, tasksOf } from "../src/common/board-terminals.ts";
-import { BoardError, parseBoard, stampTasks } from "../src/server/board.ts";
+import { BoardError, nextVersion, parseBoard, stampTasks, versionOf, wouldUndo } from "../src/server/board.ts";
+import { boardStatus } from "../src/board-cli.ts";
 import {
   type BoardLayout,
   closestInOrder,
@@ -284,6 +285,90 @@ test("a task keeps its stamp while it says the same, and is stamped anew, with w
     ["T1", 2000, "work0002"],
     ["T2", 1000, "lead0001"],
     ["T3", 2000, "work0002"],
+  ]);
+});
+
+test("setting a file older than the board is refused for what it would undo, and only for that", () => {
+  // The lead set the board at 1000; a worker changed T2 at 2000.
+  const stored = parseBoard([{ id: "T1", status: "wip" }, { id: "T2", status: "wip" }, { id: "T3", status: "todo" }], 1000, "lead0001");
+  stampTasks(stored, undefined, 1000, "lead0001");
+  stored.version = 1000;
+  const current = parseBoard([{ id: "T1", status: "wip" }, { id: "T2", status: "done", note: "merged" }, { id: "T3", status: "todo" }], 1000, "lead0001");
+  stampTasks(current, stored, 2000, "work0002");
+  current.version = nextVersion(stored, 2000);
+  expect(versionOf(current)).toBe(2000);
+  // A version is never the one before, even within the same millisecond.
+  expect(nextVersion(current, 2000)).toBe(2001);
+
+  const file = (tasks: unknown[]) => parseBoard(tasks, 3000);
+  const old = [{ id: "T1", status: "done" }, { id: "T2", status: "wip" }, { id: "T3", status: "todo" }];
+  // Made from the board before the worker's change: T2 would go back. T1, the lead's own edit, is no loss.
+  expect(wouldUndo(file(old), current, 1000)).toEqual([`T2 (changed ${new Date(2000).toISOString()} from terminal work0002) is done now, wip in the file`]);
+  // No version in the file: the same, for what changed since the board was last set.
+  expect(wouldUndo(file(old), current, undefined)).toHaveLength(1);
+  // Leaving the changed task out would remove it.
+  expect(wouldUndo(file([{ id: "T1", status: "wip" }]), current, 1000)[0]).toContain("T2 (changed");
+  expect(wouldUndo(file([{ id: "T1", status: "wip" }]), current, 1000)[0]).toContain("would be removed");
+  // Made from the board as it is, anything goes; and a file that already says what the worker said loses nothing.
+  expect(wouldUndo(file(old), current, 2000)).toEqual([]);
+  expect(wouldUndo(file([{ id: "T1", status: "done" }, { id: "T2", status: "done", note: "merged" }, { id: "T3", status: "todo" }]), current, 1000)).toEqual([]);
+  // A board from before versions has the time of its last change for one.
+  delete current.version;
+  expect(versionOf(current)).toBe(2000);
+});
+
+test("a question for the person is part of what a task says, and the overview puts it first", () => {
+  const board = parseBoard(
+    {
+      title: "Login refactor",
+      tasks: [
+        { id: "T1", title: "Map the flow", status: "done", note: "see tasks/T1/REPORT.md" },
+        { id: "T2", title: "Refresh API", status: "wip", after: ["T1"], session: "s1", note: "fixing the expiry check" },
+        { id: "T3", title: "Login page", status: "blocked", after: ["T2"], ask: "  Keep the old page\nfor a release? " },
+        { id: "T4", title: "Migration", status: "wip", session: "gone" },
+      ],
+    },
+    NOW,
+    "lead0001",
+  );
+  expect(board.tasks[2]!.ask).toBe("Keep the old page for a release?");
+  stampTasks(board, undefined, NOW - 5 * 60_000, "lead0001");
+  // Asking, or no longer asking, changes the task.
+  const answered = parseBoard({ tasks: board.tasks.map((task) => ({ ...task, ask: undefined })) }, NOW);
+  stampTasks(answered, board, NOW, "lead0001");
+  expect(answered.tasks.map((task) => task.updatedAt)).toEqual([NOW - 5 * 60_000, NOW - 5 * 60_000, NOW, NOW - 5 * 60_000]);
+
+  const tab = { id: "tab1", name: "Project", board } as TabView;
+  const sessions = [
+    { id: "lead0001", tab: "tab1", banner: "lead", exited: null, agent: { name: "claude", activity: "working" } },
+    { id: "s1", tab: "tab1", banner: "", exited: null, agent: { name: "claude", activity: "idle", since: NOW - 13 * 3_600_000 } },
+    { id: "spare", tab: "tab1", banner: "scratch", exited: null },
+  ] as unknown as SessionView[];
+  expect(boardStatus(tab, sessions, NOW)).toEqual([
+    "Login refactor: 4 tasks: 1 done, 2 wip, 1 blocked",
+    "",
+    "Waiting for the person to decide:",
+    "  T3 Login page: Keep the old page for a release?",
+    "",
+    "In progress, but their terminal is not working (nothing will go on with them unless someone acts):",
+    "  T2 Refresh API: terminal s1: claude idle 13h",
+    "  T4 Migration: terminal gone: closed",
+    "",
+    "Tasks:",
+    "T1  done     Map the flow",
+    "    changed 5m ago from lead0001",
+    "    note: see tasks/T1/REPORT.md",
+    "T2  wip      Refresh API",
+    "    after T1 · terminal s1: claude idle 13h · changed 5m ago from lead0001",
+    "    note: fixing the expiry check",
+    "T3  blocked  Login page",
+    "    after T2 · changed 5m ago from lead0001",
+    "    asks the person: Keep the old page for a release?",
+    "T4  wip      Migration",
+    "    terminal gone: closed · changed 5m ago from lead0001",
+    "",
+    "Terminals of this tab no task names:",
+    "  terminal spare: shell  scratch",
   ]);
 });
 

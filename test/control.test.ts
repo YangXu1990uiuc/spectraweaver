@@ -400,6 +400,54 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   expect(noAgent.code).toBe(1);
   expect(noAgent.err).toContain(`no coding agent runs in terminal ${worker}`);
 
+  // A question only the person can answer goes on its task; ls and the board's overview put it first.
+  await run(["board", "update", "T3", "--ask", "Keep the old page for a release?"], undefined, asLead);
+  expect((await taskOf("T3"))?.ask).toBe("Keep the old page for a release?");
+  const asking = "Waiting for the person to decide:\n  T3 Login page: Keep the old page for a release?";
+  expect((await run(["ls"], undefined, asLead)).out).toContain(asking);
+  const overview = (await run(["board", "status"], undefined, asLead)).out;
+  expect(overview).toMatch(/^Login refactor: 6 tasks: /);
+  expect(overview).toContain(asking);
+  expect(overview).toContain("T4 Migration: terminal ffffffff: closed");
+  expect(overview).toContain("note: refresh API merged");
+  await run(["board", "update", "T3", "--ask", ""], undefined, asLead);
+  expect((await taskOf("T3"))?.ask).toBeUndefined();
+
+  // The board is the server's: a file made before a worker's change would undo it, and is refused.
+  const file = await cli("board", "show", "--tab", "Project");
+  await run(["board", "update", "T3", "--note", "page half done"], undefined, asWorker);
+  const stale = await run(["board", "set", "-"], file, asLead);
+  expect(stale.code).toBe(1);
+  expect(stale.err).toContain("the board changed since this file was made");
+  expect(stale.err).toMatch(new RegExp(`T3 \\(changed \\S+ from terminal ${worker}\\) would be changed back`));
+  expect((await taskOf("T3"))?.note).toBe("page half done");
+  // The same for a file that does not say which board it was made from.
+  const bare = JSON.stringify({ title: "Login refactor", tasks: (JSON.parse(file) as { tasks: unknown[] }).tasks });
+  expect((await run(["board", "set", "-"], bare, asLead)).code).toBe(1);
+  // Made from the board as it is, it is set; and --force sets anything.
+  const fresh = JSON.parse(await cli("board", "show", "--tab", "Project")) as { version: number; tasks: Array<{ id: string; note?: string }> };
+  expect(fresh.version).toEqual(expect.any(Number));
+  fresh.tasks.find((task) => task.id === "T3")!.note = "the lead's word";
+  expect((await run(["board", "set", "-"], JSON.stringify(fresh), asLead)).code).toBe(0);
+  expect((await taskOf("T3"))?.note).toBe("the lead's word");
+  await run(["board", "update", "T3", "--note", "the worker's again"], undefined, asWorker);
+  expect((await run(["board", "set", "--force", "-"], JSON.stringify(fresh), asLead)).code).toBe(0);
+  expect((await taskOf("T3"))?.note).toBe("the lead's word");
+
+  // One task removed, but not one another waits for.
+  const held = await run(["board", "rm", "T3"], undefined, asLead);
+  expect(held.code).toBe(1);
+  expect(held.err).toContain('the task was not removed: T5 waits for "T3"');
+  await run(["board", "update", "T7", "--status", "todo", "--title", "Scratch"], undefined, asLead);
+  expect((await run(["board", "rm", "T7"], undefined, asLead)).out.trim()).toMatch(/^T7 removed; board of “Project”: 6 tasks/);
+  expect((await run(["board", "rm", "T7"], undefined, asLead)).err).toContain('there is no task "T7" on the board');
+
+  // The guides, for the coordinating agent and for its workers.
+  expect((await run(["guide"])).out).toContain("spectraweaver guide lead");
+  expect((await run(["guide", "lead"])).out).toContain("Something must wake you.");
+  expect((await run(["guide", "worker"])).out).toContain("mark your own task, then stop");
+  expect((await run(["guide", "boss"])).err).toContain("there is a guide for lead and for worker");
+
   // Mistakes are refused with what to write instead, and the board stays as it was.
   const wrong = await run(["board", "set", "-"], JSON.stringify([{ id: "T9", status: "review" }]), asLead);
   expect(wrong.code).toBe(1);

@@ -1,0 +1,141 @@
+// Copyright 2026 The SpectraWeaver Authors
+// SPDX-License-Identifier: Apache-2.0
+// Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
+
+// `spectraweaver guide`: how agents run a board well (DESIGN.md §8.7). It is advice for their
+// prompts' sake, from what went wrong in practice; nothing here is enforced. The commands
+// themselves are in `spectraweaver board --help`, which stays a reference.
+
+import { fail } from "./cli-args.ts";
+
+export const GUIDE_INDEX = `spectraweaver guide: how to run a task board well
+
+  spectraweaver guide lead     for the agent that coordinates the others
+  spectraweaver guide worker   for an agent given a task of a board
+
+The commands and the board's format are in \`spectraweaver board --help\`.
+`;
+
+export const GUIDE_LEAD = `spectraweaver guide lead: running a board well
+
+What goes wrong in practice, and what prevents it. The commands are in
+\`spectraweaver board --help\`.
+
+Tasks
+  One task, one folder, one brief, one report.
+      The brief says why the task exists, what is already ruled out, what must not be
+      touched, what "done" is as a check someone can run, and how to report. If you cannot
+      write that, the task is not ready to hand out. Start the worker on it with its first
+      prompt and name its terminal on the task:
+        spectraweaver new --cwd DIR -- claude "run \`spectraweaver guide worker\`, then read tasks/T2/BRIEF.md"
+        spectraweaver board update T2 --status wip --session ID
+  Work and results go through files, not send.
+      Text sent to a terminal is typed into its input box, in the middle of whatever a
+      person is typing there, and goes off with the person's half-written message. So a
+      worker gets its task once, with its first prompt, and you read its REPORT.md. Send
+      only to get an agent going again that stopped (at capacity, rate limited, an error)
+      and will not look at its files until told to go on.
+  A worker's report is a claim, not a fact.
+      Before you build on it, open the raw output it rests on and check one number yourself.
+
+The board
+  The board lives on the server; a file of it is a copy that goes stale.
+      Change single tasks with board update and board rm. To change the plan as a whole:
+      board show, edit what it prints, board set that. set refuses a file older than the
+      board when it would undo a task changed since (a worker's update, say); --force is for
+      when you mean to.
+  Have workers mark their own tasks.
+      board update ID --status done --note "one line", from the worker's terminal. Then
+      wait --board wakes you when one does and says which, and board show --since 30m shows
+      what changed while you were away.
+  Keep the person's decisions on the board.
+      A question only the person can answer goes on its task:
+        spectraweaver board update T7 --ask "Download the 27B checkpoint (54 GB)?"
+      The board lists it for the person above everything else. Do not carry it in the
+      conversation only, and do not start the work it decides while it is open. Once the
+      person has answered, close it (--ask "") and put the answer in the note. A new
+      direction is such a question; more of an agreed direction is not.
+  A note is one line on where the task stands now. Conclusions go in the report.
+
+Waking up
+  Something must wake you.
+      An agent that has gone idle wakes only when told to, and so do you. Before you end a
+      turn with work still out, start \`spectraweaver wait --board\` with your own background
+      run (Claude Code's run_in_background): when it ends you are woken, and it ends when a
+      task changes, when a worker stops working on a task in progress, or after 30 minutes
+      anyway. End a turn without it and nothing will wake you.
+  The 30 minutes are your patrol clock.
+      When wait returns with status 124 it lists how long each worker has been doing what
+      it does. Look at the jobs, not only at the agents: is the pid alive, does the log
+      move, is there disk and memory left. A job that hangs keeps its worker working and
+      would never wake you; one that died an hour ago costs an hour only if nobody looked.
+      Look at the workers' files and replies too (read ID --reply), to catch one going off
+      track or one that needs news from another. Then wait again. Wait longer between looks
+      with --timeout 2h, never with none.
+  Long jobs must close the loop.
+      Have workers start long jobs with their own background run: the agent counts as
+      working meanwhile ("a shell in background") and is woken when the job ends. A job
+      that has to outlive the agent (setsid, nohup) is invisible to it: then the worker also
+      starts a watcher with its background run (while kill -0 PID; do sleep 60; done), which
+      ends with the job and wakes it, and puts the pid and the log's path in the task's
+      note. A worker idle while its task is in progress, with nothing to wake it, is marked
+      in ls ("T26 in progress ⚠"): find out why and set it going again.
+  A worker stopped by a usage limit may not go on by itself once the limit lifts.
+      When ls says "lifted" (or wait --until lifted returns), send it "continue".
+  After your context is cut, look before you act.
+      spectraweaver board status prints what waits for the person, the tasks whose terminal
+      stopped, and every task with its note and its terminal's state. Read that and your
+      own log before anything else.
+
+Jobs
+  Stop a job by its pid, never by a pattern.
+      pkill -f matches the shell that runs it. Take a job's pid from the note it was written
+      in. The "pid" in ls --json is a terminal's shell: to end a terminal, spectraweaver
+      close ID.
+  Which terminal started a process?
+      Every process started in a terminal, setsid and nohup ones too, has
+      SPECTRAWEAVER_SESSION_ID=<its id> in its environment (/proc/PID/environ); those still
+      attached to it descend from its shell, whose pid ls --json gives.
+  One holder at a time for a shared resource, such as a GPU.
+      Wrap every use in one lock (flock FILE command), and chain tasks that must run in a
+      set order with "after".
+
+Memory
+  Log decisions as you make them, with the time from \`date\`, not from memory.
+      One append-only file: what you decided and why, what you stopped or started, your own
+      mistakes included. Commit it. After your context is cut, it is the only memory that
+      is not a summary.
+`;
+
+export const GUIDE_WORKER = `spectraweaver guide worker: working on a task of a board
+
+  Read your brief and the project's rules first. Work only in your task's folder.
+  Report in REPORT.md: conclusions first, then the evidence (command, output, path), then
+      what is left open. What the coordinator must decide goes at the very top. Say what
+      you changed outside the brief, and what you did not verify.
+  When you are done, mark your own task, then stop:
+        spectraweaver board update ID --status done --note "one line"
+      The coordinator is woken by that and reads your report. Never send into the
+      coordinator's terminal.
+  When you need something decided, do not guess and do not wait in silence:
+        spectraweaver board update ID --status blocked --note "what must be decided, and where the details are"
+      then stop. The coordinator is woken by that too.
+  Start a long job with your own background run (Claude Code's run_in_background): you
+      count as working meanwhile, and are woken when it ends.
+  A job that must outlive you (setsid, nohup) needs a watcher, or nobody will wake you to
+      finish the task: start one with your background run that ends when the job does
+        while kill -0 PID; do sleep 60; done
+      and put the pid and the log's path in your task's note:
+        spectraweaver board update ID --note "pid 4242, log run/log, ends about 14:00"
+  Stop a job by its pid, never by a pattern: pkill -f matches your own shell.
+`;
+
+/** `guide`, `guide lead`, `guide worker`. */
+export function cmdGuide(args: string[]): void {
+  const [who, extra] = args;
+  if (extra !== undefined) fail("usage: spectraweaver guide [lead | worker]");
+  if (who === undefined) console.log(GUIDE_INDEX);
+  else if (who === "lead") console.log(GUIDE_LEAD);
+  else if (who === "worker") console.log(GUIDE_WORKER);
+  else fail(`there is a guide for lead and for worker, not for ${JSON.stringify(who)}`);
+}

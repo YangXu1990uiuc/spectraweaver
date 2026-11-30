@@ -96,6 +96,7 @@ export async function cmdList(args: string[]): Promise<void> {
   }
   if (sessions.length === 0) console.log(wanted || ownTab ? "no terminals in that tab" : "no terminals");
   else printSessions(sessions, tabs);
+  for (const tab of shownTabs) for (const line of askLines(tab.board, shownTabs.length > 1 ? tab.name : undefined)) console.log(line);
   if (elsewhere > 0) console.log(`(this tab only; ${elsewhere} more terminal${elsewhere === 1 ? " is" : "s are"} in other tabs: --all lists them)`);
 }
 
@@ -125,8 +126,22 @@ function printSessions(sessions: readonly SessionView[], tabs: ReadonlyMap<strin
   if (own && sessions.some((session) => session.id === own)) console.log("(* is this terminal)");
 }
 
+/**
+ * The questions on a board only the person can answer, under a heading: nothing goes on with those
+ * tasks until the person has said. Empty when there are none.
+ */
+export function askLines(board: Board | undefined, tabName?: string): string[] {
+  const asking = (board?.tasks ?? []).filter((task) => task.ask);
+  if (asking.length === 0) return [];
+  return [
+    "",
+    `Waiting for the person to decide${tabName ? ` (${tabName})` : ""}:`,
+    ...asking.map((task) => `  ${task.id} ${task.title}: ${task.ask}`),
+  ];
+}
+
 /** The ids of the tasks in progress a terminal no longer works on: its agent idles, waits or stopped, or none runs. */
-function stalledHere(session: SessionView, tab: TabView | undefined, now: number): string[] {
+export function stalledHere(session: SessionView, tab: TabView | undefined, now: number): string[] {
   if (waitStates(session, now).has("working")) return [];
   return stalledTasks(tab?.board, session.id).map((task) => task.id);
 }
@@ -200,6 +215,7 @@ export async function cmdWait(args: string[]): Promise<void> {
   /** The board's tasks when the wait began, and its tab. */
   let before: Map<string, BoardTask> | undefined;
   let boardTab: string | undefined;
+  let boardNow: Board | undefined;
   /** With --board: the terminals of tasks in progress seen working since the wait began. */
   const busy = new Map<string, number | null>();
   for (let first = true; ; first = false) {
@@ -222,6 +238,7 @@ export async function cmdWait(args: string[]): Promise<void> {
       const found = (await serverCall<{ tab: TabView }>(paths, "GET", boardQuery))!.tab;
       const board = found.board;
       boardTab = found.id;
+      boardNow = board;
       const tasks = new Map((board?.tasks ?? []).map((task) => [task.id, task]));
       if (before) boardChanges = taskChanges(before, tasks, board?.lead, sessions);
       else before = tasks;
@@ -260,6 +277,7 @@ export async function cmdWait(args: string[]): Promise<void> {
         console.log("As they are now:");
       }
       show(others);
+      for (const line of askLines(boardNow)) console.log(line);
       process.exit(WAIT_TIMED_OUT);
     }
     await Bun.sleep(Math.min(WAIT_POLL_MS, Math.max(0, deadline - Date.now())));
@@ -337,16 +355,17 @@ function taskChanges(
     if (sameTask(old, task)) continue;
     const status = old.status === task.status ? task.status : `${old.status} → ${task.status}`;
     const note = task.note !== old.note ? (task.note ? ` · note: ${task.note}` : " · note removed") : "";
+    const ask = task.ask !== old.ask ? (task.ask ? ` · asks the person: ${task.ask}` : " · its question to the person is closed") : "";
     const others = (["title", "after", "session", "link"] as const).filter((field) => JSON.stringify(old[field]) !== JSON.stringify(task[field]));
-    lines.push(`${task.id} ${status}${by(task)}${note}${others.length > 0 ? ` · changed: ${others.join(", ")}` : ""}`);
+    lines.push(`${task.id} ${status}${by(task)}${note}${ask}${others.length > 0 ? ` · changed: ${others.join(", ")}` : ""}`);
   }
-  // A task goes only with a whole board pushed, from the lead.
+  // Who removed a task is not kept: the lead's own removals are left out as its own pushes are.
   if (!(self && lead === self)) for (const id of before.keys()) if (!after.has(id)) lines.push(`${id} removed`);
   return lines;
 }
 
 /** "claude/opus-5-5 working 6h50m: a shell in background", "… stopped 2h: usage limit, resets 22:30 (cyber flag)". */
-function agentText(agent: AgentStatus, now = Date.now()): string {
+export function agentText(agent: AgentStatus, now = Date.now()): string {
   const model = agent.model ? `/${agent.model.replace(/^claude-/, "")}` : "";
   // How long it has been doing it, from when the server first saw it so: a minute or more.
   const age = agent.since !== undefined && now - agent.since >= 60_000 ? ` ${elapsed(now - agent.since)}` : "";
@@ -367,7 +386,7 @@ function localTime(at: number, now: number): string {
     : `${when.getFullYear()}-${two(when.getMonth() + 1)}-${two(when.getDate())} ${clock}`;
 }
 
-function stateOf(session: SessionInfo): string {
+export function stateOf(session: SessionInfo): string {
   if (!session.exited) return "shell";
   return `exited ${session.exited.signal ?? session.exited.code ?? ""}`.trim();
 }

@@ -12,6 +12,7 @@ const BOARD_LIMITS = {
   id: 40,
   title: 200,
   note: 1000,
+  ask: 500,
   link: 1000,
   session: 64,
   boardTitle: 120,
@@ -93,6 +94,8 @@ function parseTask(raw: unknown, index: number, ids: Set<string>): BoardTask {
   if (fields.link !== undefined && fields.link !== null && fields.link !== "") {
     task.link = link(fields.link, id);
   }
+  const ask = text(fields.ask, BOARD_LIMITS.ask);
+  if (ask) task.ask = ask;
   return task;
 }
 
@@ -125,7 +128,7 @@ function link(value: unknown, id: string): string {
 
 /** What a task says, without when and by whom it was changed: two tasks saying the same are one unchanged. */
 function said(task: BoardTask): string {
-  return JSON.stringify([task.title, task.status, task.after ?? [], task.session ?? "", task.note ?? "", task.link ?? ""]);
+  return JSON.stringify([task.title, task.status, task.after ?? [], task.session ?? "", task.note ?? "", task.link ?? "", task.ask ?? ""]);
 }
 
 /** Whether two versions of a task say the same, whenever and by whomever they were stamped. */
@@ -150,6 +153,39 @@ export function stampTasks(board: Board, previous: Board | undefined, now: numbe
       else delete task.updatedBy;
     }
   }
+}
+
+/** A board's version: stored, or for a board from before versions, when it or a task of it last changed. */
+export function versionOf(board: Board): number {
+  return board.version ?? Math.max(board.updatedAt, ...board.tasks.map((task) => task.updatedAt ?? 0));
+}
+
+/** The version of a board changed at `now`: never the one it had. */
+export function nextVersion(previous: Board | undefined, now: number): number {
+  return previous ? Math.max(now, versionOf(previous) + 1) : now;
+}
+
+/**
+ * What pushing `board` over `current` would undo, one line a task: the tasks changed since the
+ * file pushed was made that it would change back or drop. A file made by `board show` says which
+ * board it was made from (`version`); one that does not is taken as made when the board was last
+ * pushed, so only single tasks changed since (a worker's `board update`) count. Empty when there
+ * is nothing to lose, and always for a file made from the board as it is.
+ */
+export function wouldUndo(board: Board, current: Board, version: unknown): string[] {
+  if (version === versionOf(current)) return [];
+  const since = typeof version === "number" && Number.isFinite(version) ? version : current.updatedAt;
+  const pushed = new Map(board.tasks.map((task) => [task.id, task]));
+  const lines: string[] = [];
+  for (const task of current.tasks) {
+    if ((task.updatedAt ?? 0) <= since) continue;
+    const mine = pushed.get(task.id);
+    if (mine && said(mine) === said(task)) continue;
+    const by = task.updatedBy ? ` from terminal ${task.updatedBy}` : "";
+    const what = !mine ? "would be removed" : mine.status !== task.status ? `is ${task.status} now, ${mine.status} in the file` : "would be changed back";
+    lines.push(`${task.id} (changed ${new Date(task.updatedAt!).toISOString()}${by}) ${what}`);
+  }
+  return lines;
 }
 
 /** A circle of tasks each waiting for the next, if there is one: the ids, the first repeated at the end. */

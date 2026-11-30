@@ -45,7 +45,7 @@ export interface Control {
   /** A tab, with its board if it has one; null if no tab has that name or id. */
   board(tab: string): TabView | null;
   /** Sets a tab's board (a name no tab has makes a tab); throws BoardError if the board is not valid. */
-  setBoard(tab: string, board: unknown, lead?: string): BoardResult;
+  setBoard(tab: string, board: unknown, lead?: string, force?: boolean): BoardResult;
   /** Removes a tab's board; null if no tab has that name or id. */
   clearBoard(tab: string): TabView | null;
   /**
@@ -53,6 +53,8 @@ export interface Control {
    * no task with that id; throws BoardError if there is no board or the result is not valid.
    */
   updateTask(tab: string, id: string, patch: Record<string, unknown>, by?: string): BoardResult;
+  /** Removes one task of a tab's board; throws BoardError if there is none, or another task waits for it. */
+  removeTask(tab: string, id: string): BoardResult;
   /**
    * The latest reply of the agent in a terminal, running or the last one it ran; null if there
    * is no such terminal, an Error saying why if there is no reply.
@@ -155,7 +157,7 @@ export function controlRoutes(control: Control, token: () => string | null, host
         if (!name) return new Response("say which tab the board is for", { status: 400 });
         const input = await body(request);
         try {
-          return Response.json(control.setBoard(name, input.board, string(input.lead)));
+          return Response.json(control.setBoard(name, input.board, string(input.lead), input.force === true));
         } catch (error) {
           if (error instanceof BoardError) return new Response(`the board was not set: ${error.message}`, { status: 400 });
           throw error;
@@ -183,6 +185,19 @@ export function controlRoutes(control: Control, token: () => string | null, host
           return Response.json(control.updateTask(name, id, patch as Record<string, unknown>, string(input.by)));
         } catch (error) {
           if (error instanceof BoardError) return new Response(`the task was not changed: ${error.message}`, { status: 400 });
+          throw error;
+        }
+      },
+      DELETE: (request: Request) => {
+        const refused = authorized(request);
+        if (refused) return refused;
+        const name = tabParam(request);
+        const id = new URL(request.url).searchParams.get("id")?.trim() ?? "";
+        if (!name || !id) return new Response("say which tab and which task", { status: 400 });
+        try {
+          return Response.json(control.removeTask(name, id));
+        } catch (error) {
+          if (error instanceof BoardError) return new Response(`the task was not removed: ${error.message}`, { status: 400 });
           throw error;
         }
       },

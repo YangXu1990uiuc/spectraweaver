@@ -152,7 +152,7 @@ export interface AgentStatus {
   detail?: string;
   /** Something wrong it works on despite ("cyber flag": rerouted to another model); shown like a stop. */
   warning?: string;
-  /** Since when it has been doing this (ms since the epoch), as far as the server has watched. */
+  /** Since when it has been doing this (ms since the epoch): as the agent recorded it, else as far as the server has watched. */
   since?: number;
   /** The model its latest reply came from ("claude-opus-5-5"), as the agent records it. */
   model?: string;
@@ -262,6 +262,8 @@ export interface BoardTask {
   note?: string;
   /** An http(s) link: a pull request, the task's folder. */
   link?: string;
+  /** A question only the person can answer, open until the coordinator removes it; the board sets such tasks apart. */
+  ask?: string;
   /**
    * When the task last changed (ms since the epoch), and from which terminal: stamped by the
    * server when a set or an update changes it, never taken from what an agent sends.
@@ -277,6 +279,12 @@ export interface Board {
   updatedAt: number;
   /** The terminal it was pushed from: the coordinating agent's own. */
   lead?: string;
+  /**
+   * Different after every change to it, a push or one task's (when it last changed, in ms, never
+   * twice the same): `board show` prints it, and a `board set` of a file made from an older board
+   * is refused. Absent on a board stored before versions.
+   */
+  version?: number;
 }
 
 export const TAB_COLORS = [

@@ -6,10 +6,12 @@
 // Its help is written for that agent, who reads it to learn the format.
 
 import { readFileSync } from "node:fs";
-import { duration, fail, flag, parseFlags } from "./cli-args.ts";
+import { duration, elapsed, fail, flag, parseFlags } from "./cli-args.ts";
 import { serverCall } from "./client.ts";
 import { type Paths, resolvePaths } from "./common/paths.ts";
 import { type Board, type SessionView, TASK_STATUSES, type TabView, type TaskStatus } from "./common/protocol.ts";
+import { agentText, askLines, stalledHere, stateOf } from "./control.ts";
+import { versionOf } from "./server/board.ts";
 import type { BoardResult } from "./server/control-api.ts";
 
 export const BOARD_HELP = `spectraweaver board: the task board of a tab
@@ -20,16 +22,28 @@ state of the terminal working on it (working, idle, waiting for approval, stoppe
 person double-clicks a task to open its terminal. How tasks are split, where they are tracked
 and how often the board is pushed are up to the agent and its prompt.
 
-  spectraweaver board set [FILE | -] [--tab NAME]
-                        replace the board with FILE, or with standard input
-  spectraweaver board update ID [--status S] [--note TEXT] [--title TEXT] [--after IDS]
-                             [--session ID] [--link URL] [--tab NAME]
+Before you run a board, read \`spectraweaver guide lead\`: what wakes you when you are idle, long
+jobs, questions for the person, picking up after your context is cut. Have each worker read
+\`spectraweaver guide worker\` first. This page is the reference.
+
+  spectraweaver board set [FILE | -] [--force] [--tab NAME]
+                        replace the board with FILE, or with standard input: tasks left out
+                        are gone. Refused when FILE is older than the board and would undo
+                        a task changed since (--force replaces it anyway)
+  spectraweaver board update ID [--status S] [--note TEXT] [--ask QUESTION] [--title TEXT]
+                             [--after IDS] [--session ID] [--link URL] [--tab NAME]
                         change one task, or add it (with --status) if the board has no
                         task ID; "" removes a field, IDS is comma-separated
+  spectraweaver board rm ID [--tab NAME]
+                        remove one task (not one another task waits for)
+  spectraweaver board status [--tab NAME]
+                        everything at a glance, as text: what waits for the person, the
+                        tasks whose terminal stopped, every task with its note and its
+                        terminal's state. The way back in after your context is cut
   spectraweaver board show [--since 30m | --since TIME] [--tab NAME]
-                        print the board as JSON; each task says when it last changed and
-                        from which terminal (updatedAt, updatedBy); --since: only those changed
-                        since then
+                        print the board as JSON, to edit and set; each task says when it last
+                        changed and from which terminal (updatedAt, updatedBy); --since: only
+                        those changed since then
   spectraweaver board clear [--tab NAME]
                         remove the board
 
@@ -44,7 +58,8 @@ The board is JSON:
       {"id": "T2", "title": "Refresh API", "status": "wip", "after": ["T1"],
        "session": "3f2a9c1d", "note": "fixing the expiry check"},
       {"id": "T3", "title": "Login page", "status": "blocked", "after": ["T2"],
-       "note": "waits for the API", "link": "https://github.com/acme/login/pull/12"}
+       "note": "waits for the API", "link": "https://github.com/acme/login/pull/12",
+       "ask": "Keep the old login page for a release, or replace it at once?"}
     ]
   }
 
@@ -56,13 +71,18 @@ The board is JSON:
            and a task in progress whose terminal is gone or idle at its shell is marked. The
            terminal is then called by its task on its window and in ls ("T2 Refresh API"), so
            there is no banner to keep up; banners are for terminals no task names
-  note     one line on what is going on
+  note     one line on where the task stands
+  ask      a question only the person can answer. The board lists such tasks for the person
+           above everything else, and so do ls and board status; remove it (--ask "") once
+           answered
   link     an http(s) link: a pull request, the task's folder
 
-Push the whole board with set when the plan changes: tasks left out are gone. For one task's
-status or note, board update is enough, and a worker can mark its own task with it (from the
-worker's terminal, it finds the tab itself); a set afterwards still replaces everything. The
-first board of a tab puts the board on the left and the pushing terminal on the right.
+The board lives on the server; a file of it is a copy that goes stale. Change single tasks
+with update and rm (a worker marks its own task with update: from its terminal, it finds the
+tab itself). To change the plan as a whole: board show, edit what it prints, board set that.
+What show prints carries the board's "version", by which set knows a file made from an older
+board. The first board of a tab puts the board on the left and the pushing terminal on the
+right.
 
 Workers' terminals (run from a terminal in the tab, they land in it):
   spectraweaver new --cwd DIR -- claude "read tasks/T2/BRIEF.md ..."
@@ -72,11 +92,12 @@ Workers' terminals (run from a terminal in the tab, they land in it):
                         board it starts put away, and the person opens it from its task
                         (--show to show it)
   spectraweaver ls [--json] [--all]  what the agents in this tab are doing (--all: every tab's):
-                                     its model, for one waiting what its dialog asks
-                                     ("detail"), for one stopped by a usage limit when it lifts
-                                     ("resetsAt"; "lifted" once it has); "T26 in progress ⚠"
-                                     on one no longer working while its task is in progress;
-                                     --json gives each terminal's shell "pid" too
+                                     its model, how long it has been so, for one waiting what
+                                     its dialog asks ("detail"), for one stopped by a usage
+                                     limit when it lifts ("resetsAt"; "lifted" once it has);
+                                     "T26 in progress ⚠" on one no longer working while its
+                                     task is in progress; then the questions waiting for the
+                                     person. --json gives each terminal's shell "pid" too
   spectraweaver read ID --reply      the agent's latest reply, without the rest of the screen
   spectraweaver read ID [--lines N]  a terminal's screen as text (N: its last N lines)
   spectraweaver wait [ID...] [--board] [--until STATES] [--timeout 30m]
@@ -85,43 +106,11 @@ Workers' terminals (run from a terminal in the tab, they land in it):
                         changes (not by you) or a task's terminal stops working while the
                         task is in progress (when it stops: one stopped already when the wait
                         begins does not end it), and says what happened; after 30 minutes
-                        (--timeout) anyway, with status 124: time to look in
-  spectraweaver send ID TEXT         type into a terminal (see below)
+                        (--timeout) anyway, with status 124: time to look in. Run it with
+                        your background run before you end a turn, or nothing wakes you
+  spectraweaver send ID TEXT         type into a terminal: only to get a stopped agent going
+                                     again; work and results go through files (see the guide)
   spectraweaver show ID              bring a terminal in front of the person
-
-Pass work and results through files, not send: a folder per task with its brief and a
-REPORT.md the worker writes, say. Text sent to a terminal is typed into its input box, in the
-middle of whatever a person is typing there, and goes off with the person's half-written
-message. So send a worker its task once, and after that only to get an agent going again that
-stopped (at capacity, rate limited, an error) and will not look at its files until told to go
-on. Workers should not send their reports into your terminal: you read their files. A worker
-stopped by a usage limit may not go on by itself once the limit lifts: when ls says "lifted"
-(or wait --until lifted returns), send it "continue".
-
-Have workers mark their own tasks (board update ID --status done --note "..."); then
-wait --board wakes you when one does, and says which, and board show --since 30m shows what
-changed while you were away.
-
-Long jobs must close the loop: an agent that has gone idle wakes only when told to. Have
-workers start long jobs with their own background run (Claude Code's run_in_background): the
-agent counts as working meanwhile ("a shell in background") and is woken when the job ends. A
-job that has to outlive the agent (setsid, nohup) is invisible to it: then the worker also
-starts a watcher with its background run (while kill -0 PID; do sleep 60; done), which ends
-with the job and wakes it, and puts the PID and the log's path in the task's note. A worker idle while
-its task is in progress, with nothing to wake it, is marked in ls ("T26 in progress ⚠"), and
-wait --board wakes you when one stops working: find out why and set it going again.
-
-Which terminal started a process: every process started in a terminal, setsid and nohup ones
-too, has SPECTRAWEAVER_SESSION_ID=<its id> in its environment (/proc/PID/environ); and those
-still attached to it descend from its shell, whose PID ls --json gives ("pid").
-
-Look in on the workers now and then (ls, their files, read --reply) to catch one going off
-track, or one that needs news from another. wait blocks until something happens, for when
-there is nothing else to do; run it in the background if your tools time out. It wakes you
-after 30 minutes even if nothing happened, listing how long each worker has been doing what
-it does ("working 6h50m: a shell in background"): a job that hangs keeps a worker working and
-would never wake you, so check anything running far longer than it should (its screen, its
-log), then wait again. Wait longer between looks with --timeout 2h, never with none.
 `;
 
 export async function cmdBoard(args: string[]): Promise<void> {
@@ -130,25 +119,27 @@ export async function cmdBoard(args: string[]): Promise<void> {
     console.log(BOARD_HELP);
     return;
   }
-  if (!["set", "update", "show", "clear"].includes(command)) fail(`unknown board command: ${command}\n\n${BOARD_HELP}`);
-  const flags = parseFlags(rest, command === "update" ? ["tab", ...TASK_OPTIONS, "after"] : command === "show" ? ["tab", "since"] : ["tab"]);
+  if (!["set", "update", "rm", "show", "status", "clear"].includes(command)) fail(`unknown board command: ${command}\n\n${BOARD_HELP}`);
+  const known: Record<string, string[]> = { update: [...TASK_OPTIONS, "after"], show: ["since"], set: ["force"] };
+  const flags = parseFlags(rest, ["tab", ...(known[command] ?? [])]);
   const paths = resolvePaths();
   const tab = await boardTab(paths, flag(flags, "tab"));
   const query = `/api/v1/board?tab=${encodeURIComponent(tab)}`;
   switch (command) {
     case "set": {
       const [file, extra] = flags.rest;
-      if (extra !== undefined) fail("usage: spectraweaver board set [FILE | -] [--tab NAME]");
+      if (extra !== undefined) fail("usage: spectraweaver board set [FILE | -] [--force] [--tab NAME]");
       const board = parse(await boardText(file), file);
       const lead = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
-      const result = needServer(await serverCall<BoardResult>(paths, "PUT", query, { board, lead }));
+      const force = flag(flags, "force") !== undefined;
+      const result = needServer(await serverCall<BoardResult>(paths, "PUT", query, { board, lead, force }));
       for (const warning of result.warnings) console.error(`warning: ${warning}`);
       console.log(`board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
       return;
     }
     case "update": {
       const [id, extra] = flags.rest;
-      if (!id || extra !== undefined) fail("usage: spectraweaver board update ID [--status S] [--note TEXT] [--title TEXT] [--after IDS] [--session ID] [--link URL]");
+      if (!id || extra !== undefined) fail("usage: spectraweaver board update ID [--status S] [--note TEXT] [--ask QUESTION] [--title TEXT] [--after IDS] [--session ID] [--link URL]");
       const patch: Record<string, unknown> = {};
       for (const option of TASK_OPTIONS) {
         const value = flag(flags, option);
@@ -156,25 +147,48 @@ export async function cmdBoard(args: string[]): Promise<void> {
       }
       const after = flag(flags, "after");
       if (after !== undefined) patch.after = after.split(",").map((word) => word.trim()).filter(Boolean);
-      if (Object.keys(patch).length === 0) fail("say what to change: --status, --note, --title, --after, --session or --link");
+      if (Object.keys(patch).length === 0) fail("say what to change: --status, --note, --ask, --title, --after, --session or --link");
       const path = `/api/v1/board/task?tab=${encodeURIComponent(tab)}&id=${encodeURIComponent(id)}`;
       const by = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
       const result = needServer(await serverCall<BoardResult>(paths, "PATCH", path, { patch, by }));
       for (const warning of result.warnings) console.error(`warning: ${warning}`);
       const task = result.tab.board!.tasks.find((candidate) => candidate.id === id);
+      // A server started before questions existed drops the field without a word.
+      if (typeof patch.ask === "string" && patch.ask.trim() && !task?.ask) {
+        fail("the question was not stored: the server running is older than this command. Restart it: spectraweaver down && spectraweaver up");
+      }
       console.log(`${id} ${task?.status ?? ""}; board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
+      return;
+    }
+    case "rm": {
+      const [id, extra] = flags.rest;
+      if (!id || extra !== undefined) fail("usage: spectraweaver board rm ID [--tab NAME]");
+      const path = `/api/v1/board/task?tab=${encodeURIComponent(tab)}&id=${encodeURIComponent(id)}`;
+      const result = needServer(await serverCall<BoardResult>(paths, "DELETE", path));
+      console.log(`${id} removed; board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
+      return;
+    }
+    case "status": {
+      if (flags.rest.length > 0) fail("usage: spectraweaver board status [--tab NAME]");
+      const found = needServer(await serverCall<{ tab: TabView }>(paths, "GET", query));
+      if (!found.tab.board) fail(`“${found.tab.name}” has no board (\`spectraweaver board set\` makes one)`);
+      const listed = needServer(await serverCall<{ sessions: SessionView[] }>(paths, "GET", "/api/v1/sessions"));
+      for (const line of boardStatus(found.tab, listed.sessions, Date.now())) console.log(line);
       return;
     }
     case "show": {
       const found = needServer(await serverCall<{ tab: TabView }>(paths, "GET", query));
       if (!found.tab.board) fail(`“${found.tab.name}” has no board (\`spectraweaver board set\` makes one)`);
       const { title, tasks, updatedAt } = found.tab.board;
+      const version = versionOf(found.tab.board);
       // --since 30m, or a time: only the tasks changed since.
       const since = flag(flags, "since");
       const from = since === undefined ? undefined : sinceTime(since);
       const shown = from === undefined ? tasks : tasks.filter((task) => (task.updatedAt ?? 0) >= from);
       const readable = shown.map((task) => (task.updatedAt === undefined ? task : { ...task, updatedAt: new Date(task.updatedAt).toISOString() }));
-      console.log(JSON.stringify({ title, tasks: readable, updatedAt: new Date(updatedAt).toISOString() }, null, 2));
+      // The version says which board a file was made from, for `board set`: not with --since, whose
+      // output is a part of the board and not one to set.
+      console.log(JSON.stringify({ title, ...(from === undefined ? { version } : {}), tasks: readable, updatedAt: new Date(updatedAt).toISOString() }, null, 2));
       return;
     }
     case "clear": {
@@ -196,7 +210,57 @@ function sinceTime(text: string): number {
 }
 
 /** The options of `board update` that set a task's field of the same name, as given. */
-const TASK_OPTIONS = ["status", "note", "title", "session", "link"] as const;
+const TASK_OPTIONS = ["status", "note", "ask", "title", "session", "link"] as const;
+
+/**
+ * `board status`: everything a coordinator needs to pick up where it left off, as text. What
+ * waits for the person first, then the terminals no longer working on a task in progress, then
+ * every task with what it waits for, its terminal's state (not for a task done), when it changed
+ * and from where, and its note in full.
+ */
+export function boardStatus(tab: TabView, sessions: readonly SessionView[], now: number): string[] {
+  const board = tab.board!;
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const lines = [`${board.title || `${tab.name} board`}: ${summary(board)}`, ...askLines(board)];
+  const stalled = board.tasks.filter((task) => {
+    if (task.status !== "wip" || !task.session) return false;
+    const session = byId.get(task.session);
+    return !session || stalledHere(session, tab, now).length > 0;
+  });
+  if (stalled.length > 0) {
+    lines.push("", "In progress, but their terminal is not working (nothing will go on with them unless someone acts):");
+    for (const task of stalled) lines.push(`  ${task.id} ${task.title}: ${terminalText(task.session!, byId, now)}`);
+  }
+  lines.push("", "Tasks:");
+  const width = Math.max(...board.tasks.map((task) => task.id.length), 2);
+  const pad = " ".repeat(width + 2);
+  for (const task of board.tasks) {
+    lines.push(`${task.id.padEnd(width)}  ${task.status.padEnd(7)}  ${task.title}`);
+    const facts = [
+      task.after?.length ? `after ${task.after.join(", ")}` : "",
+      task.session && task.status !== "done" ? terminalText(task.session, byId, now) : "",
+      task.updatedAt !== undefined ? `changed ${elapsed(now - task.updatedAt)} ago${task.updatedBy ? ` from ${task.updatedBy}` : ""}` : "",
+    ].filter(Boolean);
+    if (facts.length > 0) lines.push(`${pad}${facts.join(" · ")}`);
+    if (task.note) lines.push(`${pad}note: ${task.note}`);
+    if (task.ask) lines.push(`${pad}asks the person: ${task.ask}`);
+    if (task.link) lines.push(`${pad}link: ${task.link}`);
+  }
+  const named = new Set([board.lead, ...board.tasks.map((task) => task.session)]);
+  const others = sessions.filter((session) => session.tab === tab.id && !named.has(session.id));
+  if (others.length > 0) {
+    lines.push("", "Terminals of this tab no task names:");
+    for (const session of others) lines.push(`  ${terminalText(session.id, byId, now)}${session.banner ? `  ${session.banner}` : ""}`);
+  }
+  return lines;
+}
+
+/** "terminal 3f2a9c1d: claude working 12m: a shell in background"; one that is gone says so. */
+function terminalText(id: string, sessions: ReadonlyMap<string, SessionView>, now: number): string {
+  const session = sessions.get(id);
+  if (!session) return `terminal ${id}: closed`;
+  return `terminal ${id}: ${session.agent ? agentText(session.agent, now) : stateOf(session)}`;
+}
 
 /** The tab named, or the one the command runs in. */
 async function boardTab(paths: Paths, named: string | undefined): Promise<string> {

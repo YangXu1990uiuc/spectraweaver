@@ -34,7 +34,7 @@ const STATUS_LABEL: Record<TaskStatus, string> = { todo: "to do", wip: "in progr
 
 /** The line a person gives an agent to make it keep the board. */
 const LEAD_PROMPT =
-  "Use spectraweaver to run worker terminals and keep this tab's task board; run `spectraweaver board --help` first.";
+  "Use spectraweaver to run worker terminals and keep this tab's task board; run `spectraweaver guide lead` and `spectraweaver board --help` first.";
 
 /**
  * Layouts by the board's shape (its tasks and dependencies, card size) and direction. Kept
@@ -82,15 +82,16 @@ export interface BoardWindowOptions {
 /**
  * A board's alarms: tasks marked red and amber, and of the red ones those no terminal window
  * shows (in progress, with no one working on them), which the tab's mark counts on top of its
- * terminals'.
+ * terminals', as it does the tasks that ask the person something.
  */
 export function boardAlarms(
   tab: TabView,
   sessions: ReadonlyMap<string, SessionView>,
   now: number,
-): { red: number; amber: number; unshown: number } {
-  const counts = { red: 0, amber: 0, unshown: 0 };
+): { red: number; amber: number; unshown: number; asks: number } {
+  const counts = { red: 0, amber: 0, unshown: 0, asks: 0 };
   for (const task of tab.board?.tasks ?? []) {
+    if (task.ask) counts.asks++;
     const session = task.session ? sessions.get(task.session) : undefined;
     const alarm = taskLive(task, session, now)?.alarm;
     if (alarm === "amber") counts.amber++;
@@ -106,6 +107,9 @@ export class BoardWindow {
   private readonly title: HTMLSpanElement;
   private readonly redCount: HTMLSpanElement;
   private readonly amberCount: HTMLSpanElement;
+  private readonly askCount: HTMLSpanElement;
+  /** The questions only the person can answer, one a row, above the graph. */
+  private readonly asks: HTMLDivElement;
   private readonly summary: HTMLDivElement;
   private readonly progress: HTMLSpanElement;
   private readonly doneText: HTMLSpanElement;
@@ -149,6 +153,8 @@ export class BoardWindow {
     this.title = el("span", { class: "board-name" });
     this.redCount = el("span", { class: "badge agent stopped", hidden: "" });
     this.amberCount = el("span", { class: "badge agent waiting", hidden: "" });
+    this.askCount = el("span", { class: "badge ask", hidden: "" });
+    this.asks = el("div", { class: "board-asks", hidden: "", "aria-label": "Waiting for you to decide" });
     // Only an empty board closes: one with tasks is how the tab's windows put away come back.
     this.closeButton = el("button", { class: "icon-btn", title: "Close" }, ["✕"]);
     this.closeButton.addEventListener("click", () => options.close());
@@ -156,6 +162,7 @@ export class BoardWindow {
       el("span", { class: "board-icon", "aria-hidden": "true" }, ["▦"]),
       this.title,
       el("span", { class: "spacer" }),
+      this.askCount,
       this.redCount,
       this.amberCount,
       this.closeButton,
@@ -273,7 +280,7 @@ export class BoardWindow {
       ]),
     ]);
 
-    const body = el("div", { class: "board-body" }, [this.summary, this.graph, this.detail, this.empty]);
+    const body = el("div", { class: "board-body" }, [this.summary, this.asks, this.graph, this.detail, this.empty]);
     this.root = el("section", { class: "tile board-window", "aria-label": "Task board" }, [header, body]);
     // Ctrl + = / - / 0 zoom the graph while anything in the board has the focus.
     this.root.addEventListener("keydown", (event) => {
@@ -378,6 +385,7 @@ export class BoardWindow {
     this.detail.hidden = !board;
     this.empty.hidden = board !== undefined;
     this.closeButton.hidden = board !== undefined;
+    this.renderAsks();
     if (!board) {
       this.redCount.hidden = this.amberCount.hidden = true;
       return;
@@ -397,6 +405,33 @@ export class BoardWindow {
     this.relayout();
     this.renderCards(lives);
     this.renderDetail(lives);
+  }
+
+  /**
+   * The tasks that ask the person something, a row each above the graph: what the person is
+   * needed for must not have to be looked for among the cards. A click selects the task.
+   */
+  private renderAsks(): void {
+    const asking = (this.tab.board?.tasks ?? []).filter((task) => task.ask);
+    this.askCount.hidden = asking.length === 0;
+    this.askCount.textContent = `? ${asking.length} for you`;
+    this.askCount.title = "Tasks with a question only you can answer";
+    this.asks.hidden = asking.length === 0;
+    // Rebuilt only when it changed: a row replaced under the pointer loses the click.
+    const shown = JSON.stringify(asking.map((task) => [task.id, task.title, task.ask]));
+    if (this.asks.dataset.shown === shown) return;
+    this.asks.dataset.shown = shown;
+    this.asks.replaceChildren(
+      el("span", { class: "board-asks-title" }, ["Waiting for you to decide"]),
+      ...asking.map((task) => {
+        const row = el("button", { class: "board-ask", type: "button", title: `${task.id} ${task.title}\n${task.ask}\nAnswer the lead in its terminal; it closes the question.` }, [
+          el("span", { class: "task-id" }, [task.id]),
+          el("span", { class: "board-ask-text" }, [task.ask!]),
+        ]);
+        row.addEventListener("click", () => this.reveal(task.id));
+        return row;
+      }),
+    );
   }
 
   private renderSummary(now: number): void {
@@ -580,32 +615,35 @@ export class BoardWindow {
       }
       const live = lives.get(task.id) ?? null;
       const className = `task status-${task.status}${live?.alarm === "red" ? " alarm" : live?.alarm === "amber" ? " asking" : ""}${
-        this.selected === task.id ? " selected" : ""
-      }`;
+        task.ask ? " asks" : ""
+      }${this.selected === task.id ? " selected" : ""}`;
       if (card.className !== className) card.className = className;
       // Its content is rebuilt only when it changed: a card's text replaced under the pointer
       // would lose the click (and the double click) on it.
       // The other tasks its terminal works on: the card names those, and not the terminal, which is this card.
       const also = task.session ? board.tasks.filter((other) => other.session === task.session && other.id !== task.id).map((other) => other.id) : [];
-      const content = JSON.stringify([compact, task.title, task.status, task.note, live?.terminal, live?.text, live?.kind, also]);
+      const content = JSON.stringify([compact, task.title, task.status, task.note, task.ask, live?.terminal, live?.text, live?.kind, also]);
       if (card.dataset.shown === content) continue;
       card.dataset.shown = content;
       const id = el("span", { class: "task-id" }, [task.id]);
       const title = el("span", { class: "task-title" }, [task.title]);
       if (compact) {
         const mark = live?.alarm ? [el("span", { class: `badge agent ${live.kind}` }, [live.alarm === "red" ? "⚠" : "!"])] : [];
+        if (task.ask) mark.unshift(el("span", { class: "badge ask" }, ["?"]));
         card.replaceChildren(el("span", { class: "task-line" }, [id, " ", title]), ...mark);
       } else {
         const shared = also.length > 0 ? [el("span", { class: "task-term" }, [`also ${also.slice(0, 3).join(", ")}${also.length > 3 ? ` +${also.length - 3}` : ""}`])] : [];
+        const question = task.ask ? [el("span", { class: "badge ask" }, ["? you"])] : [];
         const second =
           live?.text || shared.length > 0
-            ? [...(live?.text ? [el("span", { class: `badge agent ${live.kind}` }, [live.text])] : []), ...shared]
-            : [el("span", { class: "task-note" }, [task.note ? `${STATUS_LABEL[task.status]}: ${task.note}` : STATUS_LABEL[task.status]])];
+            ? [...question, ...(live?.text ? [el("span", { class: `badge agent ${live.kind}` }, [live.text])] : []), ...shared]
+            : [...question, el("span", { class: "task-note" }, [task.ask || (task.note ? `${STATUS_LABEL[task.status]}: ${task.note}` : STATUS_LABEL[task.status])])];
         card.replaceChildren(el("span", { class: "task-line" }, [id, " ", title]), el("span", { class: "task-live" }, second));
       }
       card.title = [
         `${task.id} ${task.title}`,
         STATUS_LABEL[task.status] + (task.note ? `: ${task.note}` : ""),
+        task.ask && `asks you: ${task.ask}`,
         live && `terminal ${live.terminal}${live.text ? `: ${live.text}` : ""}`,
         also.length > 0 && `its terminal also works on ${also.join(", ")}`,
         live?.detail,
@@ -676,6 +714,7 @@ export class BoardWindow {
       const waits = task.after.map((id) => `${id}${status.get(id) === "done" ? " ✓" : ""}`).join(", ");
       parts.push(el("span", { class: "board-muted" }, [`after ${waits}`]));
     }
+    if (task.ask) parts.push(el("span", { class: "board-detail-ask" }, [`asks you: ${task.ask}`]));
     if (task.note) parts.push(el("span", {}, [task.note]));
     // The server only stores http(s) links; checked again here, as meta.json can be edited by hand.
     if (task.link && /^https?:\/\//i.test(task.link)) {

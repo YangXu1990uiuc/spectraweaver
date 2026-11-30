@@ -30,6 +30,21 @@ const reply = (text: string) => ({ type: "assistant", message: { role: "assistan
 const apiError = (error: string, text: string) => ({ ...reply(text), isApiErrorMessage: true, error });
 
 describe("Claude Code", () => {
+  test("since when it has idled, waited or run a shell in the background is as it recorded", () => {
+    const at = NOW - 97 * 3_600_000;
+    expect(claudeStatus({ status: "idle", statusUpdatedAt: at }, [user("hi"), reply("hello")], null, NOW)).toEqual({ activity: "idle", since: at });
+    expect(claudeStatus({ status: "shell", statusUpdatedAt: at }, [], null, NOW)).toEqual({
+      activity: "working",
+      reason: "a shell in background",
+      since: at,
+    });
+    expect(claudeStatus({ status: "waiting", statusUpdatedAt: at }, [], null, NOW)?.since).toBe(at);
+    // A turn at work has no such time: it is written again while the turn goes on.
+    expect(claudeStatus({ status: "busy", statusUpdatedAt: at }, [], null, NOW)).toEqual({ activity: "working" });
+    // A time to come is no time.
+    expect(claudeStatus({ status: "idle", statusUpdatedAt: NOW + 1000 }, [], null, NOW)).toEqual({ activity: "idle" });
+  });
+
   test("its registry says whether it works, idles or waits", () => {
     expect(claudeStatus({ status: "busy" }, [], null, NOW)).toEqual({ activity: "working" });
     expect(claudeStatus({ status: "idle" }, [user("hi"), reply("hello")], null, NOW)).toEqual({ activity: "idle" });
@@ -137,6 +152,15 @@ describe("Codex", () => {
       reason: "interrupted",
     });
     expect(codexTurn([{ type: "session_meta", payload: {} }])).toBeNull();
+  });
+
+  test("since when a turn has run or been over is as the rollout recorded", () => {
+    const at = NOW - 3 * 3_600_000;
+    const timestamp = new Date(at).toISOString();
+    expect(codexStatus([{ timestamp, type: "event_msg", payload: { type: "task_started" } }], null, NOW)).toEqual({ activity: "working", since: at });
+    expect(
+      codexStatus([{ timestamp, type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } }], null, NOW),
+    ).toEqual({ activity: "idle", since: at });
   });
 
   test("approval prompts and warnings, which it does not record, come from the screen", () => {

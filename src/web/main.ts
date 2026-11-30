@@ -984,9 +984,10 @@ function renderStatus(): void {
     }
   }
   for (const tab of tabs) {
-    const { unshown } = boardAlarms(tab, sessions, now);
-    if (unshown > 0) alerts.add(tab.id);
-    waiting += unshown;
+    // A task that asks the person something needs them as a waiting agent does.
+    const { unshown, asks } = boardAlarms(tab, sessions, now);
+    if (unshown + asks > 0) alerts.add(tab.id);
+    waiting += unshown + asks;
   }
   tabStrip.render({ tabs, activeId: view.tab?.id ?? null, counts, alerts });
   if (board && view.tab && boardTab === view.tab.id) board.update(view.tab, sessions);

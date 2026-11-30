@@ -17,6 +17,7 @@ import { daemonCall, daemonHello, isAlive, readServerState, type ServerState, se
 import type { SessionInfo } from "./common/protocol.ts";
 import { VERSION } from "./common/version.ts";
 import { BOARD_HELP, cmdBoard } from "./board-cli.ts";
+import { cmdGuide } from "./guide.ts";
 import { cmdBanner, cmdClose, cmdList, cmdNew, cmdRead, cmdSend, cmdShowHide, cmdWait } from "./control.ts";
 
 const PORT_SEARCH = 100;
@@ -604,6 +605,9 @@ try {
       break;
     case "board":
       await cmdBoard(args);
+      break;
+    case "guide":
+      cmdGuide(args);
       break;
     case "config":
       await cmdConfig(args);

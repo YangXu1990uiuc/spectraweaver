@@ -7,7 +7,7 @@
 import { VERSION } from "./common/version.ts";
 
 export const FIRST_PORT = 7777;
-const BOOLEAN_FLAGS = new Set(["all", "clear", "rotate", "reset", "allow-remote", "json", "no-enter", "show", "changed", "reply", "board"]);
+const BOOLEAN_FLAGS = new Set(["all", "clear", "rotate", "reset", "allow-remote", "json", "no-enter", "show", "changed", "reply", "board", "force"]);
 
 export const USAGE = `spectraweaver ${VERSION}: persistent terminals in the browser
 
@@ -63,9 +63,10 @@ Terminals (for scripts and coding agents too; ID is a terminal's id, from \`ls\`
                         only a state entered after the wait began, as after a send. --board:
                         return too once a task of the board changes, not by this terminal, or
                         a task's terminal stops working while the task is in progress (when
-                        it stops, not while it stays stopped), and say what happened. After --timeout (30m by default; none waits for
-                        ever) it returns anyway, with status 124 and how long each has been
-                        doing what it does: time to look in
+                        it stops, not while it stays stopped), and say what happened. After
+                        --timeout (30m by default; none waits for ever) it returns anyway,
+                        with status 124 and how long each has been doing what it does: time
+                        to look in
   spectraweaver banner ID TEXT
                         set a terminal's banner (a terminal a board's task names shows its task
                         instead, until no task names it)
@@ -76,12 +77,16 @@ Terminals (for scripts and coding agents too; ID is a terminal's id, from \`ls\`
   spectraweaver close ID  close a terminal, ending its program
 
 Task boards (for an agent coordinating others; \`spectraweaver board --help\` explains them):
-  spectraweaver board set [FILE | -] [--tab NAME]
+  spectraweaver board set [FILE | -] [--force] [--tab NAME]
                         show a tab's tasks and what each waits for as a graph, with the live
-                        state of the terminal working on each
-  spectraweaver board update ID [--status S] [--note TEXT] [--tab NAME] ...
-                        change one task, or add it
-  spectraweaver board show [--since 30m] | clear [--tab NAME]
+                        state of the terminal working on each; a file older than the board
+                        that would undo a change made since is refused, unless --force
+  spectraweaver board update ID [--status S] [--note TEXT] [--ask QUESTION] [--tab NAME] ...
+                        change one task, or add it; --ask: a question for the person
+  spectraweaver board rm ID | status | show [--since 30m] | clear [--tab NAME]
+                        remove a task; everything at a glance as text; the board as JSON
+  spectraweaver guide [lead | worker]
+                        how to run a board well, for the coordinating agent and its workers
 
 In the foreground (for debugging, or under a service manager):
   spectraweaver daemon    run the daemon in the foreground

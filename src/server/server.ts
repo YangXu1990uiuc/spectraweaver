@@ -38,7 +38,7 @@ import {
   validatePassword,
 } from "./auth.ts";
 import { agentNamed, detectAgent, resumeCommand, shellQuote } from "./agents.ts";
-import { BoardError, parseBoard, stampTasks } from "./board.ts";
+import { BoardError, nextVersion, parseBoard, stampTasks, wouldUndo } from "./board.ts";
 import { type AgentDirs, agentDirs, Conversations } from "./conversations.ts";
 import { type Control, type CreateRequest, controlRoutes } from "./control-api.ts";
 import { DaemonClient } from "./daemon-client.ts";
@@ -94,7 +94,7 @@ const MAX_CLIENT_BACKLOG = 32 * 1024 * 1024;
 /** The JSON a sign-in or a password change sends is tiny; larger bodies are not read. */
 const MAX_JSON_BYTES = 64 * 1024;
 /** What `board update` may change of a task (its id names it). */
-const TASK_FIELDS = ["title", "status", "after", "session", "note", "link"] as const;
+const TASK_FIELDS = ["title", "status", "after", "session", "note", "link", "ask"] as const;
 const REVIVAL_EVERY_MS = 15_000;
 const STATUS_EVERY_MS = 2000;
 /** The rows of a terminal's screen read to tell what its agent shows. */
@@ -663,8 +663,9 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           // It may have gone, or exited (which clears its status), while the screen was read.
           if (!sessions.has(session.id) || sessions.get(session.id)!.exited) return;
           const previous = statuses.get(session.id);
-          // How long it has been working, idle or stopped: from the first look that saw it so.
-          if (status) status.since = previous?.activity === status.activity ? previous.since : Date.now();
+          // How long it has been working, idle or stopped: from when the agent recorded it (which a
+          // restart of this server does not lose), else from the first look that saw it so.
+          if (status) status.since ??= previous?.activity === status.activity ? previous.since : Date.now();
           const atPrompt = running ? running.isShell : undefined;
           const promptChanged = prompts.get(session.id) !== atPrompt;
           if (!promptChanged && JSON.stringify(status) === JSON.stringify(previous)) return;
@@ -763,12 +764,23 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       return view(session);
     },
     board: (name) => findTab(name) ?? null,
-    setBoard: (name, input, lead) => {
+    setBoard: (name, input, lead, force) => {
       // Checked before the tab is looked up, so a board with mistakes makes no tab.
       const now = Date.now();
       const pusher = lead && sessions.has(lead) ? lead : undefined;
       const board = parseBoard(input, now, pusher);
+      // A file older than the board would undo what was changed since: refused, unless told to.
+      const current = findTab(name)?.board;
+      const undone = current && !force ? wouldUndo(board, current, (input as { version?: unknown } | null)?.version) : [];
+      if (undone.length > 0) {
+        throw new BoardError(
+          `the board changed since this file was made, and setting it would undo that:\n${undone.map((line) => `  ${line}`).join("\n")}\n` +
+            "Run `spectraweaver board show`, make your changes in what it prints, and set that; or change single tasks with " +
+            "`board update` and `board rm`. `board set --force` replaces the board anyway.",
+        );
+      }
       const tab = tabFor(name);
+      board.version = nextVersion(current, now);
       stampTasks(board, meta.board(tab), now, pusher);
       if (meta.setBoard(tab, board)) layOutForBoard(tab, board);
       broadcastTabs();
@@ -800,7 +812,9 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       // when its lead last pushed it, which says whether the lead keeps up; the task gets its own stamp.
       const lead = current.lead && sessions.has(current.lead) ? current.lead : undefined;
       const board = parseBoard({ title: current.title, tasks }, current.updatedAt, lead);
-      stampTasks(board, current, Date.now(), by && sessions.has(by) ? by : undefined);
+      const now = Date.now();
+      board.version = nextVersion(current, now);
+      stampTasks(board, current, now, by && sessions.has(by) ? by : undefined);
       meta.setBoard(tab.id, board);
       broadcastTabs();
       const changed = board.tasks.find((candidate) => candidate.id === id);
@@ -809,6 +823,26 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           ? [`task "${id}": there is no terminal ${changed.session} (\`spectraweaver ls\` lists them)`]
           : [];
       return { tab: meta.tabs().find((candidate) => candidate.id === tab.id)!, warnings };
+    },
+    removeTask: (name, id) => {
+      const tab = findTab(name);
+      const current = tab?.board;
+      if (!tab || !current) throw new BoardError(`“${name}” has no board`);
+      if (!current.tasks.some((task) => task.id === id)) throw new BoardError(`there is no task "${id}" on the board`);
+      const waiting = current.tasks.filter((task) => task.after?.includes(id)).map((task) => task.id);
+      if (waiting.length > 0) {
+        throw new BoardError(
+          `${waiting.join(", ")} wait${waiting.length === 1 ? "s" : ""} for "${id}": say first what ${waiting.length === 1 ? "it waits" : "they wait"} for instead ` +
+            `(\`spectraweaver board update ${waiting[0]} --after IDS\`, or --after "" for nothing)`,
+        );
+      }
+      const lead = current.lead && sessions.has(current.lead) ? current.lead : undefined;
+      const board = parseBoard({ title: current.title, tasks: current.tasks.filter((task) => task.id !== id) }, current.updatedAt, lead);
+      board.version = nextVersion(current, Date.now());
+      stampTasks(board, current, Date.now(), undefined);
+      meta.setBoard(tab.id, board);
+      broadcastTabs();
+      return { tab: meta.tabs().find((candidate) => candidate.id === tab.id)!, warnings: [] };
     },
     reply: (id) => {
       const session = sessions.get(id);

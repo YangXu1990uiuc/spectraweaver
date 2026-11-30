@@ -160,24 +160,28 @@ export function claudeStatus(
 ): Found | null {
   const status = registry?.status;
   const warning = transcript ? claudeWarning(transcript) : undefined;
+  // No time for a turn at work: Claude Code writes that one again while the turn goes on.
   if (status === "busy") return withWarning({ activity: "working" }, warning);
+  // Since when its turn has been over (idle, waiting, a shell in the background), as it recorded.
+  const at = typeof registry?.statusUpdatedAt === "number" && registry.statusUpdatedAt <= now ? registry.statusUpdatedAt : undefined;
+  const since = <T extends Found>(found: T): T => (at === undefined ? found : { ...found, since: at });
   // Its turn is over but a shell it started in the background still runs; it carries on by itself
   // when that ends, so it is not done: working, as far as anyone watching it is concerned.
   const shells = screen ? backgroundShells(screen.lines) : 0;
   if (status === "shell" || (status === "idle" && shells > 0)) {
-    return withWarning({ activity: "working", reason: shells > 1 ? `${shells} shells in background` : "a shell in background" }, warning);
+    return since(withWarning({ activity: "working", reason: shells > 1 ? `${shells} shells in background` : "a shell in background" }, warning));
   }
   const asks = screen ? dialogText("claude", screen.lines) : undefined;
-  if (status === "waiting") return withDetail({ activity: "waiting", reason: waitingLabel(registry?.waitingFor) }, asks);
+  if (status === "waiting") return since(withDetail({ activity: "waiting", reason: waitingLabel(registry?.waitingFor) }, asks));
   const dialog = screen ? screenSignals("claude", screen.lines).waiting : undefined;
   if (dialog) return withDetail({ activity: "waiting", reason: dialog }, asks);
   const stop = transcript ? claudeStop(transcript, now) : null;
-  if (stop) return { activity: "stopped", ...stop };
+  if (stop) return status === "idle" ? since({ activity: "stopped", ...stop }) : { activity: "stopped", ...stop };
   // Some versions classify a turn's ending themselves.
   if (registry?.tempo === "blocked" && typeof registry.needs === "string") {
     return { activity: "stopped", reason: short(registry.needs), detail: text(registry.detail) };
   }
-  if (status === "idle") return withWarning({ activity: "idle" }, warning);
+  if (status === "idle") return since(withWarning({ activity: "idle" }, warning));
   // Versions that write no status.
   return screenStatus("claude", screen, now, quietMs);
 }
@@ -272,6 +276,8 @@ interface CodexTurn {
   resetsAt?: number;
   /** The turn ended without a reply and without saying why (versions that record no errors). */
   silent?: boolean;
+  /** When the turn began or ended, if the rollout says. */
+  at?: number;
 }
 
 export function codexStatus(rollout: Line[] | null, screen: ScreenText | null, now: number, quietMs = QUIET_MS): Found | null {
@@ -280,13 +286,15 @@ export function codexStatus(rollout: Line[] | null, screen: ScreenText | null, n
   if (signals.waiting) return withDetail({ activity: "waiting", reason: signals.waiting }, dialogText("codex", screen!.lines));
   const turn = rollout ? codexTurn(rollout, now) : null;
   const warning = signals.warning;
-  if (turn?.activity === "working") return withWarning({ activity: "working" }, warning);
+  // Since when, as the rollout recorded the turn's beginning or end.
+  const since = (found: Found): Found => (turn?.at === undefined || turn.at > now ? found : { ...found, since: turn.at });
+  if (turn?.activity === "working") return since(withWarning({ activity: "working" }, warning));
   if (turn?.activity === "stopped") {
     const stop: Found = { activity: "stopped", reason: turn.reason, detail: turn.detail };
     if (turn.resetsAt !== undefined) stop.resetsAt = turn.resetsAt;
-    return stop;
+    return since(stop);
   }
-  if (turn?.activity === "idle" && !turn.silent) return withWarning({ activity: "idle", reason: turn.reason }, warning);
+  if (turn?.activity === "idle" && !turn.silent) return since(withWarning({ activity: "idle", reason: turn.reason }, warning));
   return screenStatus("codex", screen, now, quietMs) ?? (turn ? { activity: turn.activity } : null);
 }
 
@@ -296,18 +304,20 @@ export function codexTurn(rollout: Line[], now = Date.now()): CodexTurn | null {
     const line = rollout[i]!;
     if (line.type !== "event_msg") continue;
     const payload = line.payload as Line | undefined;
+    const at = writtenAt(line);
+    const timed = (turn: CodexTurn): CodexTurn => (at === undefined ? turn : { ...turn, at });
     switch (payload?.type) {
       case "task_started":
       case "turn_started":
-        return { activity: "working" };
+        return timed({ activity: "working" });
       case "task_complete":
       case "turn_complete":
-        if (payload.error) return { activity: "stopped", ...codexError(payload.error, writtenAt(line) ?? now) };
-        return { activity: "idle", silent: !("error" in payload) && payload.last_agent_message == null };
+        if (payload.error) return timed({ activity: "stopped", ...codexError(payload.error, at ?? now) });
+        return timed({ activity: "idle", silent: !("error" in payload) && payload.last_agent_message == null });
       case "turn_aborted":
-        if (payload.error) return { activity: "stopped", ...codexError(payload.error, writtenAt(line) ?? now) };
-        if (payload.reason === "budget_limited") return { activity: "stopped", reason: "budget limit" };
-        return { activity: "idle", reason: payload.reason === "interrupted" ? "interrupted" : undefined };
+        if (payload.error) return timed({ activity: "stopped", ...codexError(payload.error, at ?? now) });
+        if (payload.reason === "budget_limited") return timed({ activity: "stopped", reason: "budget limit" });
+        return timed({ activity: "idle", reason: payload.reason === "interrupted" ? "interrupted" : undefined });
     }
   }
   return null;
