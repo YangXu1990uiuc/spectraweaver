@@ -1036,6 +1036,7 @@ dialog section {
 .board-body {
   flex: 1;
   min-height: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
   background: #1c1c1c;
@@ -1407,17 +1408,60 @@ dialog section {
   min-width: 0;
 }
 
+/* The bar is two lines high whatever it says, so that selecting a task never resizes the graph
+   (which would move the task from under a double click). What does not fit ends in "…" and shows
+   while the pointer is on the bar, over the graph: its text is placed in the board's body, the
+   bar only keeps the room. */
 .board-detail {
+  --bar: 52px;
   flex: none;
+  height: var(--bar);
+  font-size: 12px;
+}
+
+.board-detail-text {
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  min-height: var(--bar);
+  max-height: var(--bar);
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  min-height: 32px;
-  padding: 6px 12px;
-  font-size: 12px;
+  padding: 8px 12px;
+  overflow: hidden;
   background: #222222;
   border-top: 1px solid var(--border);
+}
+
+/* Running text, so that a long note goes on where the short facts end. */
+.board-detail-lines {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  min-width: 0;
+  line-height: 17px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.board-detail-lines > * {
+  margin-right: 10px;
+}
+
+.board-detail.more:hover .board-detail-text {
+  align-items: flex-start;
+  max-height: min(320px, 100%);
+  overflow-y: auto;
+  box-shadow: 0 -6px 16px rgba(0, 0, 0, 0.45);
+}
+
+.board-detail.more:hover .board-detail-lines {
+  display: block;
+  overflow: visible;
 }
 
 .board-detail strong {

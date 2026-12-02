@@ -27,6 +27,8 @@ const MAX_ZOOM = 3;
 const KEY_ZOOM = 1.2;
 /** A press on the background that moves less than this is a click, not a pan. */
 const PAN_THRESHOLD_PX = 4;
+// The two lines of text the detail bar has room for (styles.css: .board-detail-lines).
+const DETAIL_LINES_PX = 34;
 /** A tab's board window before anyone places it: the left of the tab. */
 export const DEFAULT_BOARD_FRAME: Omit<Frame, "z"> = { x: 0, y: 0, w: 0.6, h: 1 };
 
@@ -125,6 +127,9 @@ export class BoardWindow {
   private readonly edges: { done: SVGPathElement; doneHeads: SVGPathElement; waiting: SVGPathElement; waitingHeads: SVGPathElement };
   private readonly svg: SVGSVGElement;
   private readonly detail: HTMLDivElement;
+  private readonly detailText: HTMLDivElement;
+  private readonly detailLines: HTMLDivElement;
+  private detailShown = "";
   private readonly empty: HTMLDivElement;
   private readonly cards = new Map<string, HTMLButtonElement>();
   private readonly chrome: WindowChrome;
@@ -259,7 +264,11 @@ export class BoardWindow {
       },
       { passive: false },
     );
-    this.detail = el("div", { class: "board-detail" });
+    // The bar keeps its height whatever it says: one that grew with a long note would shrink the
+    // graph at the first click on a task, and move the task from under the second one.
+    this.detailLines = el("div", { class: "board-detail-lines" });
+    this.detailText = el("div", { class: "board-detail-text" }, [this.detailLines]);
+    this.detail = el("div", { class: "board-detail" }, [this.detailText]);
 
     const prompt = el("textarea", { class: "board-prompt", readonly: "", rows: "2", "aria-label": "A line for the agent's prompt" });
     prompt.value = LEAD_PROMPT;
@@ -522,6 +531,7 @@ export class BoardWindow {
       for (const [id, card] of this.cards) this.place(card, id);
     }
     this.fit(area);
+    this.markDetail();
   }
 
   /** Puts a card where the layout has it. */
@@ -698,15 +708,15 @@ export class BoardWindow {
     const board = this.tab.board!;
     const task = this.selected ? board.tasks.find((candidate) => candidate.id === this.selected) : undefined;
     if (!task) {
-      this.detail.replaceChildren(
+      this.showDetail([
         el("span", { class: "board-muted" }, [
           "Click a task to see it; double-click to open its terminal; right-click to put it away or terminate it.",
         ]),
-      );
+      ]);
       return;
     }
     const status = new Map(board.tasks.map((candidate) => [candidate.id, candidate.status]));
-    const parts: Array<Node | string> = [
+    const parts: HTMLElement[] = [
       el("strong", {}, [`${task.id} ${task.title}`]),
       el("span", { class: `status-pill status-${task.status}` }, [STATUS_LABEL[task.status]]),
     ];
@@ -714,23 +724,35 @@ export class BoardWindow {
       const waits = task.after.map((id) => `${id}${status.get(id) === "done" ? " ✓" : ""}`).join(", ");
       parts.push(el("span", { class: "board-muted" }, [`after ${waits}`]));
     }
-    if (task.ask) parts.push(el("span", { class: "board-detail-ask" }, [`asks you: ${task.ask}`]));
-    if (task.note) parts.push(el("span", {}, [task.note]));
-    // The server only stores http(s) links; checked again here, as meta.json can be edited by hand.
-    if (task.link && /^https?:\/\//i.test(task.link)) {
-      parts.push(el("a", { href: task.link, target: "_blank", rel: "noopener noreferrer" }, ["link ↗"]));
-    }
+    // The short facts first: of a long question or note, the bar shows only how it begins.
+    const live = lives.get(task.id);
+    parts.push(el("span", { class: "board-muted" }, [live ? `terminal ${live.terminal}${live.text ? ` · ${live.text}` : ""}` : "no terminal"]));
     if (task.updatedAt !== undefined) {
       const by = task.updatedBy ? ` by ${this.sessions.get(task.updatedBy)?.banner || task.updatedBy}` : "";
       parts.push(el("span", { class: "board-muted" }, [`changed ${ago(task.updatedAt, Date.now())}${by}`]));
     }
-    const live = lives.get(task.id);
-    parts.push(el("span", { class: "spacer" }));
-    parts.push(
-      el("span", { class: "board-muted" }, [
-        live ? `terminal ${live.terminal}${live.text ? ` · ${live.text}` : ""} · double-click to open` : "no terminal",
-      ]),
-    );
-    this.detail.replaceChildren(...parts);
+    // The server only stores http(s) links; checked again here, as meta.json can be edited by hand.
+    if (task.link && /^https?:\/\//i.test(task.link)) {
+      parts.push(el("a", { href: task.link, target: "_blank", rel: "noopener noreferrer" }, ["link ↗"]));
+    }
+    if (task.ask) parts.push(el("span", { class: "board-detail-ask" }, [`asks you: ${task.ask}`]));
+    if (task.note) parts.push(el("span", {}, [task.note]));
+    this.showDetail(parts);
+  }
+
+  /** Replaced only when it says something else: text a person selected or scrolled to stays. */
+  private showDetail(parts: HTMLElement[]): void {
+    const shown = parts.map((part) => part.outerHTML).join("");
+    if (shown === this.detailShown) return;
+    this.detailShown = shown;
+    // Text between them, so that a line breaks there and a copy keeps them apart.
+    this.detailLines.replaceChildren(...parts.flatMap((part, index) => (index > 0 ? [" ", part] : [part])));
+    this.detailText.scrollTop = 0;
+    this.markDetail();
+  }
+
+  /** Marks the bar when it holds more than its two lines; pointing at it then shows the rest. */
+  private markDetail(): void {
+    this.detail.classList.toggle("more", this.detailLines.scrollHeight > DETAIL_LINES_PX + 1);
   }
 }
