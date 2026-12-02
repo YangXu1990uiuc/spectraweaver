@@ -308,7 +308,11 @@ export const TILE_COLORS = ["#e36fa8", "#cca700", "#3794ff", "#2ea043", "#b180d7
 export const GRID_PATTERN = /^[1-9]x[1-9]$/;
 
 export type ClientMessage =
-  | { t: "sub"; session: string }
+  /**
+   * Watch a terminal. A browser that kept it as it was at offset `from` of the snapshot numbered
+   * `gen` says so, and is sent what it missed (`resume`) if the server still has that.
+   */
+  | { t: "sub"; session: string; from?: number; gen?: number }
   | { t: "unsub"; session: string }
   | { t: "input"; session: string; data: string; binary?: boolean }
   | { t: "focus"; session: string; focused: boolean }
@@ -332,7 +336,9 @@ export type ClientMessage =
   | { t: "restore"; ids: string[] }
   | { t: "forget"; ids: string[] }
   /** Asks for the agents' recent conversations. */
-  | { t: "conversations" };
+  | { t: "conversations" }
+  /** Answered with `pong` once the daemon has answered the server: how long a key's way takes. */
+  | { t: "ping"; n: number };
 
 export type ServerMessage =
   | { t: "hello"; version: string }
@@ -341,7 +347,10 @@ export type ServerMessage =
   | { t: "sessions"; sessions: SessionView[] }
   | { t: "session"; session: SessionView }
   | { t: "removed"; session: string }
-  | { t: "snapshot"; snapshot: Snapshot }
+  /** `gen` numbers the stream the snapshot belongs to: a resize, or a new server, starts another. */
+  | { t: "snapshot"; snapshot: Snapshot; gen?: number }
+  /** The terminal the browser kept continues at `offset`: the output it missed follows, then the rest. */
+  | { t: "resume"; session: string; offset: number; gen: number }
   | { t: "bell"; session: string }
   | { t: "lost"; sessions: LostSession[] }
   /**
@@ -349,6 +358,12 @@ export type ServerMessage =
    * last seen running with (to resume them the same way).
    */
   | { t: "conversations"; conversations: Conversation[]; flags: Record<string, string> }
+  /**
+   * The answer to ping `n`, in ms. `daemon`: how long the daemon took to answer the server;
+   * `waited`: how long the server itself kept this ping waiting; `held`: the longest the server
+   * was held by other work in the last seconds.
+   */
+  | { t: "pong"; n: number; daemon: number; waited: number; held: number }
   | { t: "error"; message: string };
 
 // ---- terminal theme --------------------------------------------------------------------
@@ -377,7 +392,7 @@ export function encodeJsonFrame(message: unknown): Uint8Array {
   return withHeader(KIND_JSON, encoder.encode(JSON.stringify(message)));
 }
 
-function encodeOutputPayload(sessionId: string, offset: number, data: Uint8Array): Uint8Array {
+export function encodeOutputPayload(sessionId: string, offset: number, data: Uint8Array): Uint8Array {
   const id = encoder.encode(sessionId);
   if (id.length > 255) throw new Error("session id too long");
   const payload = new Uint8Array(1 + id.length + 8 + data.length);

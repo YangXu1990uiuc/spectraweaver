@@ -136,6 +136,15 @@ code {
   background: var(--muted);
 }
 
+/* How long a key's way takes, while that is slow. */
+.lag {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #cca700;
+  white-space: nowrap;
+}
+
 .status.ok {
   background: var(--ok);
 }

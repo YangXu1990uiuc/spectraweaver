@@ -27,6 +27,7 @@ import { type MenuEntry, openMenu } from "./menu.ts";
 import { createNewTerminalDialog, preferredTextPx, recommendedSize } from "./new-dialog.ts";
 import { createResizeDialog } from "./resize-dialog.ts";
 import { createRestoreDialog } from "./restore-dialog.ts";
+import { describeTrips, PING_EVERY_MS, slowLabel, TRIPS_KEPT, type Trip } from "./round-trip.ts";
 import { cellAt, measureFont } from "./sizing.ts";
 import { SESSION_DRAG_TYPE, TabStrip } from "./tabs.ts";
 import { FONT_FAMILY, TermView } from "./term-view.ts";
@@ -102,6 +103,8 @@ function showTab(id: string): void {
 
 const app = document.getElementById("app") as HTMLDivElement;
 const statusDot = el("span", { class: "status down", title: "Connecting…" });
+// Beside the dot while a key's way to the daemon and back is slow (round-trip.ts).
+const lagLabel = el("span", { class: "lag", hidden: "" });
 const newButton = el(
   "button",
   { class: "primary", title: "A new terminal in a free spot, in the directory of the terminal you last used" },
@@ -170,6 +173,7 @@ const tabStrip = new TabStrip({
 const topbar = el("header", { class: "topbar" }, [
   el("span", { class: "brand" }, ["SpectraWeaver"]),
   statusDot,
+  lagLabel,
   tabStrip.element,
 ]);
 if (!window.isSecureContext) {
@@ -568,10 +572,64 @@ restoreButton.addEventListener("click", () => restoreDialog.open());
 
 function setStatus(): void {
   statusDot.className = `status ${connected ? (daemonUp ? "ok" : "warn") : "down"}`;
-  statusDot.title = connected ? (daemonUp ? "Connected" : "Daemon not running") : "Reconnecting…";
+  statusDot.title = connected ? (daemonUp ? ["Connected", ...describeTrips(trips, Date.now())].join("\n") : "Daemon not running") : "Reconnecting…";
+  lagLabel.title = statusDot.title;
   if (!connected) notice.textContent = "Connection to the server lost. Reconnecting…";
   else if (!daemonUp) notice.textContent = "The daemon is not running. Start it with `spectraweaver up`.";
   notice.hidden = connected && daemonUp;
+}
+
+// ---- how long a key's way takes ---------------------------------------------------------
+
+const trips: Trip[] = [];
+let pingOut: { n: number; at: number } | null = null;
+let pings = 0;
+// How late a short timer fires is how long this page was held by other work.
+const PAGE_TICK_MS = 100;
+/** The longest since the last answer, and since the ping now out was sent. */
+let pageHeld = 0;
+let pageHeldInTrip = 0;
+let pageTickAt = performance.now();
+let pageTickShown = false;
+setInterval(() => {
+  const now = performance.now();
+  const shown = document.visibilityState === "visible";
+  // Not across a time in the background, where browsers slow timers down.
+  if (shown && pageTickShown) {
+    const late = now - pageTickAt - PAGE_TICK_MS;
+    pageHeld = Math.max(pageHeld, late);
+    pageHeldInTrip = Math.max(pageHeldInTrip, late);
+  }
+  pageTickAt = now;
+  pageTickShown = shown;
+}, PAGE_TICK_MS);
+setInterval(() => {
+  if (document.visibilityState !== "visible" || !connected) {
+    pingOut = null;
+  } else if (!pingOut) {
+    pingOut = { n: ++pings, at: performance.now() };
+    pageHeldInTrip = 0;
+    send({ t: "ping", n: pingOut.n });
+  }
+  showRoundTrip();
+}, PING_EVERY_MS);
+
+function onPong(n: number, daemon: number, waited: number, held: number): void {
+  if (!pingOut || n !== pingOut.n) return;
+  const total = performance.now() - pingOut.at;
+  trips.push({ at: Date.now(), total, daemon, network: Math.max(0, total - daemon - waited - pageHeldInTrip), server: held, page: pageHeld });
+  pageHeld = 0;
+  while (trips.length > TRIPS_KEPT) trips.shift();
+  pingOut = null;
+  showRoundTrip();
+}
+
+function showRoundTrip(): void {
+  // Only once a ping was answered: a page left open from before the server learnt to is not told "no answer".
+  const label = connected && trips.length > 0 ? slowLabel(trips, Date.now(), pingOut ? performance.now() - pingOut.at : 0) : null;
+  lagLabel.hidden = label === null;
+  if (label !== null && lagLabel.textContent !== label) lagLabel.textContent = label;
+  setStatus();
 }
 
 let shownIcon = "";
@@ -1043,7 +1101,13 @@ function onServerMessage(message: ServerMessage): void {
       render();
       return;
     case "snapshot":
-      tiles.get(message.snapshot.session)?.terminal?.applySnapshot(message.snapshot);
+      tiles.get(message.snapshot.session)?.terminal?.applySnapshot(message.snapshot, message.gen);
+      return;
+    case "pong":
+      onPong(message.n, message.daemon, message.waited, message.held);
+      return;
+    case "resume":
+      tiles.get(message.session)?.terminal?.applyResume(message.offset, message.gen);
       return;
     case "bell": {
       // Notifications arrive as bells too, often: a terminal already marked needs nothing more.

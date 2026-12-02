@@ -99,6 +99,8 @@ export class TermView {
   private readonly sessionId: string;
   private ready = false;
   private expectedOffset = 0;
+  /** The stream this terminal's content belongs to, as the server numbers it; null if it holds none to go on from. */
+  private gen: number | null = null;
   /** A fraction of the font that fills the tile, MIN_ZOOM..1. */
   private zoom: number;
   private focused = false;
@@ -201,7 +203,8 @@ export class TermView {
     this.term.focus();
   }
 
-  applySnapshot(snapshot: Snapshot): void {
+  /** `gen` numbers the stream the snapshot belongs to; a terminal kept as it is can go on in it. */
+  applySnapshot(snapshot: Snapshot, gen?: number): void {
     if (snapshot.cols !== this.term.cols || snapshot.rows !== this.term.rows) {
       // A resize this tile asked for keeps the text at the size it had, as a window keeps its
       // font when it is dragged larger or smaller; other tiles keep their zoom.
@@ -215,6 +218,18 @@ export class TermView {
     this.term.reset();
     this.term.write(snapshot.data);
     this.expectedOffset = snapshot.offset;
+    this.gen = gen ?? null;
+    this.ready = true;
+    this.awaitingSnapshotSince = null;
+  }
+
+  /** The server has what this terminal missed since `offset`: it follows, as ordinary output. */
+  applyResume(offset: number, gen: number): void {
+    if (gen !== this.gen || offset !== this.expectedOffset) {
+      this.gen = null;
+      this.resync();
+      return;
+    }
     this.ready = true;
     this.awaitingSnapshotSince = null;
   }
@@ -224,6 +239,7 @@ export class TermView {
     if (offset !== this.expectedOffset) {
       // A gap would silently corrupt the screen; ask for a fresh snapshot instead.
       console.warn(`session ${this.sessionId}: expected offset ${this.expectedOffset}, got ${offset}`);
+      this.gen = null;
       this.resync();
       return;
     }
@@ -235,10 +251,13 @@ export class TermView {
     if (this.paused) return;
     this.ready = false;
     this.awaitingSnapshotSince = Date.now();
-    this.options.send({ t: "sub", session: this.sessionId });
+    // A terminal kept as it was (the page was in the background, the connection dropped) says
+    // where it is: the server sends what it missed, if it still has that, and not all of it again.
+    const kept = this.gen === null ? {} : { from: this.expectedOffset, gen: this.gen };
+    this.options.send({ t: "sub", session: this.sessionId, ...kept });
   }
 
-  /** Stops receiving output, for a page in the background; resume() catches up with a snapshot. */
+  /** Stops receiving output, for a page in the background; resume() catches up with what it missed. */
   pause(): void {
     if (this.paused) return;
     this.paused = true;

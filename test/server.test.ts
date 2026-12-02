@@ -109,6 +109,11 @@ class Tab {
     return this.outputs.get(sessionId) ?? "";
   }
 
+  /** How far this tab has the terminal's output. */
+  offset(sessionId: string): number {
+    return this.offsets.get(sessionId) ?? -1;
+  }
+
   async next<T extends ServerMessage>(predicate: (message: ServerMessage) => boolean): Promise<T> {
     let found: ServerMessage | undefined;
     await until(() => (found = this.messages.find(predicate)) !== undefined, "a server message");
@@ -209,6 +214,117 @@ test("resizing from one tab: every tab learns the size and gets a fresh screen, 
   a.close();
   b.close();
 }, 20_000);
+
+test("a browser that was away is sent what it missed, not the whole terminal again", async () => {
+  const a = await Tab.open();
+  const b = await Tab.open();
+  a.send({ t: "create", cols: 80, rows: 24 });
+  const { session } = await a.next<{ t: "session"; session: SessionView }>((m) => m.t === "session");
+  const id = session.id;
+  a.send({ t: "sub", session: id });
+  const first = await a.next<{ t: "snapshot"; snapshot: Snapshot; gen?: number }>((m) => m.t === "snapshot");
+  const gen = first.gen!;
+  expect(typeof gen).toBe("number");
+  a.send({ t: "input", session: id, data: "echo here-$((6*7))\r" });
+  await until(() => a.output(id).includes("here-42"), "the output while watching");
+
+  // Its page goes to the background: nobody watches while the terminal goes on.
+  const away = async (command: string, marker: string) => {
+    a.send({ t: "unsub", session: id });
+    b.send({ t: "input", session: id, data: `${command}\r` });
+    // Another browser looks in, to see that the output is there, and leaves again.
+    b.send({ t: "sub", session: id });
+    await until(() => b.output(id).includes(marker), "the output while away");
+    b.send({ t: "unsub", session: id });
+    await Bun.sleep(100);
+  };
+  await away("echo away-$((6*7))", "away-42");
+  const from = a.offset(id);
+  a.send({ t: "sub", session: id, from, gen });
+  const resume = await a.next<{ t: "resume"; session: string; offset: number; gen: number }>((m) => m.t === "resume");
+  expect([resume.session, resume.offset, resume.gen]).toEqual([id, from, gen]);
+  // The bytes it missed follow as ordinary output, from where it was (Tab throws on a gap), and it goes on.
+  await until(() => a.output(id).includes("away-42"), "what it missed");
+  a.send({ t: "input", session: id, data: "echo back-$((6*7))\r" });
+  await until(() => a.output(id).includes("back-42"), "the output after coming back");
+  expect(a.messages.some((m) => m.t === "snapshot")).toBe(false);
+
+  // Caught up already: it resumes with nothing to send.
+  a.send({ t: "unsub", session: id });
+  await Bun.sleep(100);
+  a.send({ t: "sub", session: id, from: a.offset(id), gen });
+  await a.next((m) => m.t === "resume");
+  expect(a.messages.some((m) => m.t === "snapshot")).toBe(false);
+
+  // A terminal from another stream (an earlier server's, say), or an offset the server never sent: a snapshot.
+  a.send({ t: "unsub", session: id });
+  a.send({ t: "sub", session: id, from: a.offset(id), gen: gen - 1 });
+  expect((await a.next<{ t: "snapshot"; snapshot: Snapshot; gen?: number }>((m) => m.t === "snapshot")).gen).toBe(gen);
+  a.send({ t: "unsub", session: id });
+  a.send({ t: "sub", session: id, from: a.offset(id) + 1, gen });
+  await a.next((m) => m.t === "snapshot");
+  expect(a.messages.some((m) => m.t === "resume")).toBe(false);
+
+  // More than is kept went by: a snapshot.
+  const before = a.offset(id);
+  await away("head -c 1300000 /dev/zero | tr '\\0' x; echo; echo flood-$((6*7))", "flood-42");
+  a.send({ t: "sub", session: id, from: before, gen });
+  const flooded = await a.next<{ t: "snapshot"; snapshot: Snapshot }>((m) => m.t === "snapshot");
+  expect(flooded.snapshot.data).toContain("flood-42");
+  expect(a.messages.some((m) => m.t === "resume")).toBe(false);
+
+  // Resized while away: what it kept is at the old size, so a snapshot, of a new stream.
+  a.send({ t: "unsub", session: id });
+  await Bun.sleep(100);
+  const kept = a.offset(id);
+  b.send({ t: "resize", session: id, cols: 100, rows: 30 });
+  await a.next((m) => m.t === "session" && m.session.id === id && m.session.cols === 100);
+  a.send({ t: "sub", session: id, from: kept, gen });
+  const resized = await a.next<{ t: "snapshot"; snapshot: Snapshot; gen?: number }>((m) => m.t === "snapshot");
+  expect([resized.snapshot.cols, resized.snapshot.rows]).toEqual([100, 30]);
+  expect(resized.gen).toBeGreaterThan(gen);
+  expect(a.messages.some((m) => m.t === "resume")).toBe(false);
+
+  a.send({ t: "close", session: id });
+  await a.next((m) => m.t === "removed" && m.session === id);
+  a.close();
+  b.close();
+}, 30_000);
+
+test("snapshots of many terminals asked for at once all arrive, each followed by its output", async () => {
+  const a = await Tab.open();
+  const ids: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    a.send({ t: "create", cols: 80, rows: 24 });
+    ids.push((await a.next<{ t: "session"; session: SessionView }>((m) => m.t === "session" && !ids.includes(m.session.id))).session.id);
+  }
+  // One asked for twice, and one given up before its turn: neither holds the others up.
+  for (const id of ids) a.send({ t: "sub", session: id });
+  a.send({ t: "sub", session: ids[0]! });
+  a.send({ t: "unsub", session: ids[5]! });
+  for (const id of ids.slice(0, 5)) await a.next((m) => m.t === "snapshot" && m.snapshot.session === id);
+  await Bun.sleep(200);
+  expect(a.messages.some((m) => m.t === "snapshot" && m.snapshot.session === ids[5])).toBe(false);
+  expect(a.messages.some((m) => m.t === "error")).toBe(false);
+  for (const id of ids.slice(0, 5)) a.send({ t: "input", session: id, data: "echo all-$((6*7))\r" });
+  await until(() => ids.slice(0, 5).every((id) => a.output(id).includes("all-42")), "every terminal's output");
+  for (const id of ids) a.send({ t: "close", session: id });
+  for (const id of ids) await a.next((m) => m.t === "removed" && m.session === id);
+  a.close();
+}, 30_000);
+
+test("a ping is answered by way of the daemon, with how long that took", async () => {
+  const a = await Tab.open();
+  a.send({ t: "ping", n: 7 });
+  const pong = await a.next<{ t: "pong"; n: number; daemon: number; waited: number; held: number }>((m) => m.t === "pong");
+  expect(pong.n).toBe(7);
+  for (const part of [pong.daemon, pong.waited, pong.held]) {
+    expect(part).toBeGreaterThanOrEqual(0);
+    expect(part).toBeLessThan(2000);
+  }
+  expect(pong.held).toBeGreaterThanOrEqual(pong.waited);
+  a.close();
+});
 
 test("sessions survive a server restart", async () => {
   const before = await Tab.open();

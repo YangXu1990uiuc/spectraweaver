@@ -114,6 +114,7 @@ Closing the browser leaves everything running. After the server reboots, Spectra
   - Linux: Ctrl+Shift+C and Ctrl+Shift+V.
   - macOS: Cmd+C and Cmd+V.
   - Programs that use the mouse, such as Claude Code and Codex, select text themselves and copy it with their own keys (shown as sent to the terminal), which works. To select in the terminal instead, hold Shift while dragging (Option on macOS).
+- **When typing feels slow:** hover the dot beside "SpectraWeaver", top left. It says how long a key's way to the daemon and back takes, measured every two seconds, and where the time went: the daemon, the network, or the server or the page being held by other work. A slow moment shows beside the dot by itself ("340 ms"). If those numbers are quick and typing is still slow, it is the program in the terminal that answers slowly.
 - **Browser shortcuts:** a normal browser tab keeps Ctrl+W, Ctrl+T and Ctrl+N for itself, so they never reach the terminal. Open the page as an app window instead: launch the browser with `--app=URL` (Quick start, step 5), or, over an SSH tunnel, install the page as an app in Chrome or Edge.
 
 ## Shared servers, small or NFS home directories

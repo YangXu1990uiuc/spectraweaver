@@ -17,6 +17,8 @@ import {
   type LostSession,
   MAX_UPLOAD_BYTES,
   type ScreenText,
+  decodeOutputPayload,
+  encodeOutputPayload,
   type ServerMessage,
   type SessionInfo,
   type SessionView,
@@ -25,6 +27,7 @@ import {
   type TabView,
 } from "../common/protocol.ts";
 import { VERSION } from "../common/version.ts";
+import { Replay } from "./replay.ts";
 import indexPage from "../web/index.html";
 import {
   boundHostAllowlist,
@@ -62,6 +65,9 @@ export interface ServerOptions {
   statusEveryMs?: number;
   /** How long a program must print nothing to be taken as no longer working (tests shorten it). */
   statusQuietMs?: number;
+  /** How long a terminal nobody watches is still followed, and how many such at most (tests shorten them). */
+  idleFanKeepMs?: number;
+  idleFansMax?: number;
   /** Where Claude Code and Codex keep their conversations; from the environment by default. */
   agentDirs?: AgentDirs;
   /** Where files uploaded from the browser go; uploadDir() by default. */
@@ -83,10 +89,27 @@ interface ClientData {
 
 type Client = ServerWebSocket<ClientData>;
 
-/** Per-session fan-out: browsers that have received a snapshot get every later frame. */
+/**
+ * Per-session fan-out: browsers that have received a snapshot get every later frame. A fan
+ * outlives its last browser for a while, still subscribed, so that one coming back is sent what
+ * it missed and not the whole terminal again.
+ */
 interface Fan {
   active: Set<Client>;
   subscribed: boolean;
+  /** Numbers the stream a browser's kept terminal belongs to; a resize starts another. */
+  gen: number;
+  /** The latest output, from the offset the daemon's subscription began at; null until then. */
+  replay: Replay | null;
+  /** Since when no browser watches it. */
+  idleAt: number | null;
+}
+
+/** A browser's request for a snapshot, waiting its turn (see pumpSnapshots). */
+interface SnapshotJob {
+  client: Client;
+  sessionId: string;
+  fan: Fan;
 }
 
 // A browser that cannot keep up is disconnected; it reconnects and gets fresh snapshots.
@@ -96,6 +119,11 @@ const MAX_JSON_BYTES = 64 * 1024;
 /** What `board update` may change of a task (its id names it). */
 const TASK_FIELDS = ["title", "status", "after", "session", "note", "link", "ask"] as const;
 const REVIVAL_EVERY_MS = 15_000;
+/** How long a terminal nobody watches is still followed, and how many such at most. */
+const IDLE_FAN_KEEP_MS = 30 * 60_000;
+const IDLE_FANS_MAX = 64;
+/** How often the server looks at how late it is (see `pong`). */
+const HELD_TICK_MS = 100;
 const STATUS_EVERY_MS = 2000;
 /** The rows of a terminal's screen read to tell what its agent shows. */
 const STATUS_SCREEN_ROWS = 60;
@@ -135,6 +163,10 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   const sessions = new Map<string, SessionInfo>();
   const clients = new Set<Client>();
   const fans = new Map<string, Fan>();
+  // Numbers no earlier server gave out, so a browser's kept terminal is not taken for a later one.
+  let generation = Date.now();
+  const idleFanKeepMs = options.idleFanKeepMs ?? IDLE_FAN_KEEP_MS;
+  const idleFansMax = options.idleFansMax ?? IDLE_FANS_MAX;
   const owner = { user: ownerName(), host: hostname() };
   /** What the connected daemon answers beyond protocol 1's first requests (HelloResult.features). */
   let daemonFeatures = new Set<string>();
@@ -221,13 +253,19 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       onDisconnected: () => {
         log("daemon disconnected");
         fans.clear();
+        snapshotJobs.length = 0;
         daemonFeatures = new Set();
         broadcast({ t: "daemon", up: false, features: [] });
       },
       onEvent: (event) => onDaemonEvent(event),
       onOutput: (payload, sessionId) => {
         const fan = fans.get(sessionId);
-        if (fan) for (const client of fan.active) send(client, payload);
+        if (!fan) return;
+        for (const client of fan.active) send(client, payload);
+        if (fan.replay) {
+          const { offset, data } = decodeOutputPayload(payload);
+          fan.replay.push(offset, data);
+        }
       },
     },
     log,
@@ -281,6 +319,12 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         session.cols = event.cols;
         session.rows = event.rows;
         broadcastSession(event.session);
+        // What a browser away kept is at the old size: it cannot go on from there.
+        const fan = fans.get(event.session);
+        if (fan) {
+          fan.gen = ++generation;
+          if (fan.replay) fan.replay = new Replay(fan.replay.end);
+        }
         // Every viewer gets a snapshot at the new size. This event comes in stream order, before
         // anything the program prints for the new size, and subscribe() takes the browser out of
         // the fan first: no output meant for the new grid reaches a browser still showing the old one.
@@ -294,7 +338,12 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     }
   }
 
-  function subscribe(client: Client, sessionId: string): void {
+  /**
+   * `from` and `gen`: the browser kept the terminal as it was at that offset of that stream (its
+   * page was in the background, its connection dropped). If the output since is still held, it is
+   * sent that and goes on; otherwise, and for a terminal it does not have, a snapshot.
+   */
+  function subscribe(client: Client, sessionId: string, from?: number, gen?: number): void {
     if (!sessions.has(sessionId)) {
       sendJson(client, { t: "error", message: `no such session: ${sessionId}` });
       return;
@@ -303,27 +352,70 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     if (!daemon.connected) return; // resubscribed on reconnect
     let fan = fans.get(sessionId);
     if (!fan) {
-      fan = { active: new Set(), subscribed: false };
+      fan = { active: new Set(), subscribed: false, gen: ++generation, replay: null, idleAt: null };
       fans.set(sessionId, fan);
     }
-    const current = fan;
+    fan.idleAt = null;
     // The browser resets its terminal on every snapshot, so a repeat subscribe starts clean.
-    current.active.delete(client);
-    const op = current.subscribed ? "snapshot" : "subscribe";
-    current.subscribed = true;
-    // This callback runs in frame order: every output frame after it continues from the
-    // snapshot's offset, so the browser is added to the fan exactly at that point.
-    daemon.request({ op, session: sessionId }, (response) => {
-      if (fans.get(sessionId) !== current) return;
-      if (!response.ok) {
-        if (op === "subscribe") current.subscribed = false;
-        sendJson(client, { t: "error", message: response.error });
+    fan.active.delete(client);
+    if (from !== undefined && gen === fan.gen && fan.replay) {
+      const missed = fan.replay.since(from);
+      if (missed) {
+        // The replay ends at the last frame relayed, so the next one continues it exactly.
+        sendJson(client, { t: "resume", session: sessionId, offset: from, gen: fan.gen });
+        if (missed.length > 0) send(client, encodeOutputPayload(sessionId, from, missed));
+        fan.active.add(client);
         return;
       }
-      if (!clients.has(client) || !client.data.subs.has(sessionId)) return;
-      sendJson(client, { t: "snapshot", snapshot: response.result as Snapshot });
-      current.active.add(client);
-    });
+    }
+    const waiting = snapshotJobs.findIndex((job) => job.client === client && job.sessionId === sessionId);
+    if (waiting >= 0) snapshotJobs.splice(waiting, 1);
+    snapshotJobs.push({ client, sessionId, fan });
+    pumpSnapshots();
+  }
+
+  /**
+   * Asks the daemon for the snapshots browsers wait for, one at a time. A snapshot of a terminal
+   * with a full scrollback takes the daemon tens of milliseconds in which it relays nothing: a
+   * tab of thirty asked for at once held every terminal's keys for two seconds. Between two
+   * snapshots the daemon gets to what else came in.
+   */
+  const snapshotJobs: SnapshotJob[] = [];
+  let snapshotting = false;
+  function pumpSnapshots(): void {
+    if (snapshotting) return;
+    if (!daemon.connected) {
+      snapshotJobs.length = 0; // every browser subscribes again on reconnect
+      return;
+    }
+    for (let job = snapshotJobs.shift(); job; job = snapshotJobs.shift()) {
+      const { client, sessionId, fan } = job;
+      if (fans.get(sessionId) !== fan || !clients.has(client) || !client.data.subs.has(sessionId)) continue;
+      const op = fan.subscribed ? "snapshot" : "subscribe";
+      fan.subscribed = true;
+      snapshotting = true;
+      // This callback runs in frame order: every output frame after it continues from the
+      // snapshot's offset, so the browser is added to the fan exactly at that point.
+      daemon.request({ op, session: sessionId }, (response) => {
+        snapshotting = false;
+        try {
+          if (fans.get(sessionId) !== fan) return;
+          if (!response.ok) {
+            if (op === "subscribe") fan.subscribed = false;
+            sendJson(client, { t: "error", message: response.error });
+            return;
+          }
+          const snapshot = response.result as Snapshot;
+          if (op === "subscribe") fan.replay = new Replay(snapshot.offset);
+          if (!clients.has(client) || !client.data.subs.has(sessionId)) return;
+          sendJson(client, { t: "snapshot", snapshot, gen: fan.gen });
+          fan.active.add(client);
+        } finally {
+          pumpSnapshots();
+        }
+      });
+      return;
+    }
   }
 
   function unsubscribe(client: Client, sessionId: string): void {
@@ -333,14 +425,49 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     if (!fan) return;
     fan.active.delete(client);
     for (const other of clients) if (other.data.subs.has(sessionId)) return;
-    fans.delete(sessionId);
-    daemon.request({ op: "unsubscribe", session: sessionId });
+    fan.idleAt = Date.now();
+    dropIdleFans();
   }
+
+  /** Stops following terminals nobody has watched for a while, and the longest unwatched beyond a number. */
+  function dropIdleFans(): void {
+    const now = Date.now();
+    const idle = [...fans].filter(([, fan]) => fan.idleAt !== null).sort((a, b) => b[1].idleAt! - a[1].idleAt!);
+    idle.forEach(([sessionId, fan], index) => {
+      if (index < idleFansMax && now - fan.idleAt! < idleFanKeepMs) return;
+      fans.delete(sessionId);
+      daemon.request({ op: "unsubscribe", session: sessionId });
+    });
+  }
+  const idleFanTimer = setInterval(dropIdleFans, 30_000);
+
+  // How late a short timer fires is how long the server was held by other work: the longest in
+  // this window of two seconds and in the one before, for a page asking where a key's time went.
+  let held = 0;
+  let heldBefore = 0;
+  let heldTicks = 0;
+  let heldTickAt = performance.now();
+  /** How long the server has been held right now, as far as its timer shows. */
+  const overdue = () => Math.max(0, performance.now() - heldTickAt - HELD_TICK_MS);
+  const heldTimer = setInterval(() => {
+    const now = performance.now();
+    held = Math.max(held, now - heldTickAt - HELD_TICK_MS);
+    heldTickAt = now;
+    if (++heldTicks % (2000 / HELD_TICK_MS) === 0) {
+      heldBefore = held;
+      held = 0;
+    }
+  }, HELD_TICK_MS);
 
   function onClientMessage(client: Client, message: ClientMessage): void {
     switch (message.t) {
       case "sub":
-        subscribe(client, String(message.session));
+        subscribe(
+          client,
+          String(message.session),
+          typeof message.from === "number" ? message.from : undefined,
+          typeof message.gen === "number" ? message.gen : undefined,
+        );
         return;
       case "unsub":
         unsubscribe(client, String(message.session));
@@ -354,6 +481,28 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           binary: message.binary === true,
         });
         return;
+      case "ping": {
+        // By way of the daemon, as a key goes: the page shows how long that took, and where. The
+        // server's own part is what its timer is overdue when the ping, and the answer, get their turn.
+        const n = Number(message.n);
+        const waited = overdue();
+        const started = performance.now();
+        const answer = () => {
+          if (!clients.has(client)) return;
+          const late = overdue();
+          const tenth = (value: number) => Math.round(value * 10) / 10;
+          sendJson(client, {
+            t: "pong",
+            n,
+            daemon: tenth(Math.max(0, performance.now() - started - late)),
+            waited: tenth(waited + late),
+            held: tenth(Math.max(held, heldBefore, waited, late)),
+          });
+        };
+        if (daemon.connected) daemon.request({ op: "list" }, answer);
+        else answer();
+        return;
+      }
       case "focus":
         daemon.request({
           op: "focus",
@@ -1088,6 +1237,8 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     async stop() {
       clearInterval(revivalTimer);
       clearInterval(statusTimer);
+      clearInterval(idleFanTimer);
+      clearInterval(heldTimer);
       daemon.stop();
       await server.stop(true);
       meta.flush();
