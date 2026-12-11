@@ -437,16 +437,14 @@ function terminalMenu(sessionId: string, open: boolean): MenuEntry[] {
     entries.push({ label: "Put away", action: () => putAway(sessionId) });
   }
   if (entries.length > 0) entries.push("-");
-  // What people and agents call it by, to pass on: its id (what every command takes), the name
-  // its window shows, the title its program gave it.
+  // What people and agents call it by, to pass on, in one entry: its id (what every command
+  // takes), the name its window shows, the title its program gave it, and its tab. There were
+  // four (the id, the name, the title, all of it), and choosing among them was more work than
+  // deleting from what was pasted; the id alone is a click on it in the header.
   const tab = tabs.find((candidate) => candidate.id === session.tab);
   const name = boardName(tab?.board, sessionId, tab?.name ?? "")?.text || session.banner;
-  const brief = (text: string) => (text.length > 40 ? `${text.slice(0, 39)}…` : text);
-  entries.push({ label: `Copy id: ${sessionId}`, action: () => copyText(sessionId) });
-  if (name) entries.push({ label: `Copy name: ${brief(name)}`, action: () => copyText(name) });
-  if (session.title) entries.push({ label: `Copy title: ${brief(session.title)}`, action: () => copyText(session.title) });
   const all = [sessionId, name, session.title, tab ? `tab ${tab.name}` : ""].filter(Boolean).join(" · ");
-  entries.push({ label: "Copy all of it, with its tab", action: () => copyText(all) });
+  entries.push({ label: "Copy title", action: () => copyText(all) });
   if (session.alarm) {
     entries.push("-");
     entries.push({ label: `Turn its alarm off (every ${everyText(session.alarm.everyMs)} idle)`, action: () => send({ t: "alarm-off", session: sessionId }) });
