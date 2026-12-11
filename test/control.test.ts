@@ -6,7 +6,8 @@
 // with fake Claude Code and Codex programs that act out working, waiting and stopping.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BUILD } from "../src/common/build.ts";
@@ -265,6 +266,83 @@ test("status says which copy each part runs, and when the server runs older code
   expect(same).not.toContain("note:");
   expect((await cli("version")).trim()).toBe(BUILD);
 });
+
+test("a wait ends at its timeout whatever becomes of the files and the server it reads", async () => {
+  const tab = "Timeouts";
+  const lead = (await cli("new", "--tab", tab, "--cwd", project)).trim();
+  await run(["board", "set", "-"], JSON.stringify({ tasks: [{ id: "T1", title: "one", status: "todo" }] }), { SPECTRAWEAVER_SESSION_ID: lead });
+  const wait = (timeout: string) => {
+    const started = Date.now();
+    const child = Bun.spawn(["bun", CLI, "wait", "--board", "--timeout", timeout], { env: { ...env, SPECTRAWEAVER_SESSION_ID: lead }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const ended = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]).then(([code, out, err]) => ({ code, out, err, took: Date.now() - started }));
+    const within = (ms: number) => Promise.race([ended, Bun.sleep(ms).then(() => (child.kill(9), { code: -1, out: "", err: "still running: killed by the test", took: Date.now() - started }))]);
+    return { within };
+  };
+  // A file the wait reads stops answering in the middle of it, as one on a network filesystem that
+  // has stalled does (a FIFO nobody writes to stands in for it: a read of it never returns). The
+  // wait read where the server is and its token at every look, each read able to hold the whole
+  // command, its timeout with it, for as long as the file kept silent.
+  const where = temp.paths.serverStateFile;
+  const stalled = wait("4s");
+  await Bun.sleep(1500);
+  renameSync(where, `${where}.kept`);
+  expect(Bun.spawnSync(["mkfifo", where]).exitCode).toBe(0);
+  const first = await stalled.within(15_000);
+  rmSync(where);
+  renameSync(`${where}.kept`, where);
+  expect([first.code, first.err]).toEqual([124, ""]);
+  expect(first.out).toContain("4s passed and nothing happened.");
+  expect(first.took).toBeLessThan(8000);
+
+  // A server that stops answering: connections are taken and nothing comes back. Through a relay
+  // that can be told to do just that.
+  const state = readFileSync(temp.paths.serverStateFile, "utf8");
+  let stall = false;
+  const held = new Set<Socket>();
+  const relay = createServer((from) => {
+    held.add(from);
+    from.on("error", () => {}).on("close", () => held.delete(from));
+    if (stall) return;
+    const to = connect(server.port, "127.0.0.1");
+    to.on("error", () => from.destroy());
+    from.pipe(to).pipe(from);
+  });
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const viaRelay = () => writeFileSync(temp.paths.serverStateFile, JSON.stringify({ ...(JSON.parse(state) as object), port: (relay.address() as AddressInfo).port }));
+  const stopAnswering = () => {
+    stall = true;
+    for (const socket of held) socket.destroy();
+  };
+  try {
+    viaRelay();
+    const silent = wait("5s");
+    await Bun.sleep(1500);
+    stopAnswering();
+    const second = await silent.within(20_000);
+    // It ends at its timeout all the same, and says what it does not know and since when.
+    expect(second.code).toBe(124);
+    expect(second.out).toMatch(/^5s passed\. The server has not answered since \d\d:\d\d \(asked \d+ times?; the last: .+\), so what the agents are doing is not known/);
+    expect(second.took).toBeLessThan(12_000);
+
+    // A server restarted in the middle of a wait (on another port, here): the wait finds it again
+    // and goes on, and wakes for what it was waiting for.
+    stall = false;
+    viaRelay();
+    const across = wait("30s");
+    await Bun.sleep(1500);
+    stopAnswering();
+    writeFileSync(temp.paths.serverStateFile, state);
+    await Bun.sleep(2500);
+    expect((await run(["board", "update", "T1", "--status", "wip", "--tab", tab])).code).toBe(0);
+    const third = await across.within(20_000);
+    expect([third.code, third.err]).toEqual([0, ""]);
+    expect(third.out).toContain("T1 todo → wip");
+  } finally {
+    writeFileSync(temp.paths.serverStateFile, state);
+    relay.close();
+    for (const socket of held) socket.destroy();
+  }
+}, 90_000);
 
 test("an agent's state in words says what is not the agent's own word", () => {
   const now = 1_800_000_000_000;

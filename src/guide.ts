@@ -102,7 +102,8 @@ Waking up
       turn with work still out, start \`spectraweaver wait --board\` with your own background
       run (Claude Code's run_in_background): when it ends you are woken, and it ends when a
       task changes, when a worker stops working on a task in progress, or after 30 minutes
-      anyway. End a turn without it and nothing will wake you.
+      anyway, whatever the server does meanwhile (it goes on through a restart of the
+      server). End a turn without it and nothing will wake you.
   The 30 minutes are your patrol clock.
       When wait returns with status 124 it lists how long each worker has been doing what
       it does. Look at the jobs, not only at the agents: is the pid alive, does the log
