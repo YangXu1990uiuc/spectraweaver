@@ -31,13 +31,19 @@ Usage:
                         keep state (socket, logs, tabs) under PATH, e.g. on a local disk
                         when the home directory is small or on NFS
 
-Terminals (for scripts and coding agents too; ID is a terminal's id, from \`ls\` or \`new\`):
+Terminals (for scripts and coding agents too; ID is a terminal's id, from \`ls\` or \`new\`).
+Every terminal is in one tab, and a tab is one team's: its board, its lead, its workers. Run in
+a SpectraWeaver terminal, a command means that terminal's own tab unless told otherwise, and
+says so when the ID it is given is another tab's:
+  spectraweaver whoami [--json]
+                        which terminal this is, its tab, and what the tab's board says of it:
+                        its lead, or the tasks it works on and where their lead is
   spectraweaver ls [--json] [--tab NAME | --all]
-                        list terminals (from a SpectraWeaver terminal: those of its own tab,
-                        unless --tab or --all): tab, banner, and what each one's coding agent
-                        is doing (working, idle, waiting for an answer, or stopped and why) and
-                        its model; --json adds what a waiting agent's dialog asks, and when a
-                        usage limit lifts
+                        list terminals, tab by tab under each tab's name (from a SpectraWeaver
+                        terminal: only its own tab, unless --tab or --all): what each one's
+                        coding agent is doing (working, idle, waiting for an answer, or stopped
+                        and why), its model and its name; --json adds what a waiting agent's
+                        dialog asks, and when a usage limit lifts
   spectraweaver new [--tab NAME] [--banner TEXT] [--size 160x48] [--cwd DIR] [--show] [-- COMMAND...]
                         create a terminal (160x48 unless --size) and print its id; COMMAND is
                         typed into its shell. It lands in the tab of the terminal the command

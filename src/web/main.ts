@@ -423,6 +423,17 @@ function terminalMenu(sessionId: string, open: boolean): MenuEntry[] {
     entries.push({ label: "Put away", action: () => putAway(sessionId) });
   }
   if (entries.length > 0) entries.push("-");
+  // What people and agents call it by, to pass on: its id (what every command takes), the name
+  // its window shows, the title its program gave it.
+  const tab = tabs.find((candidate) => candidate.id === session.tab);
+  const name = boardName(tab?.board, sessionId, tab?.name ?? "")?.text || session.banner;
+  const brief = (text: string) => (text.length > 40 ? `${text.slice(0, 39)}…` : text);
+  entries.push({ label: `Copy id: ${sessionId}`, action: () => copyText(sessionId) });
+  if (name) entries.push({ label: `Copy name: ${brief(name)}`, action: () => copyText(name) });
+  if (session.title) entries.push({ label: `Copy title: ${brief(session.title)}`, action: () => copyText(session.title) });
+  const all = [sessionId, name, session.title, tab ? `tab ${tab.name}` : ""].filter(Boolean).join(" · ");
+  entries.push({ label: "Copy all of it, with its tab", action: () => copyText(all) });
+  entries.push("-");
   entries.push({ label: session.exited ? "Remove terminal" : "Terminate…", danger: true, action: () => terminate(sessionId) });
   return entries;
 }
@@ -659,6 +670,8 @@ class Tile {
   private readonly chrome: WindowChrome;
   private readonly body: HTMLDivElement;
   private readonly banner: HTMLInputElement;
+  /** The terminal's id, as `spectraweaver ls` and agents give it; a click copies it. */
+  private readonly idChip: HTMLButtonElement;
   private readonly subtitle: HTMLSpanElement;
   private readonly size: HTMLButtonElement;
   private readonly exitBadge: HTMLSpanElement;
@@ -675,6 +688,11 @@ class Tile {
     const grip = el("span", { class: "grip", draggable: "true", title: "Drag onto a tab to move this terminal" }, ["⠿"]);
     this.banner = el("input", { class: "banner", placeholder: "What is this terminal doing?", spellcheck: "false" });
     this.boardLabel = el("button", { class: "board-label", type: "button", hidden: "" });
+    this.idChip = el(
+      "button",
+      { class: "term-id", type: "button", title: "This terminal's id: what `spectraweaver ls` lists it by and agents call it. Click to copy; right-click the header for more." },
+      [session.id],
+    );
     this.subtitle = el("span", { class: "subtitle" });
     this.size = el("button", { class: "meta size-btn", type: "button" });
     this.exitBadge = el("span", { class: "badge exited", hidden: "" });
@@ -686,6 +704,7 @@ class Tile {
     const header = el("div", { class: "tile-header" }, [
       grip,
       el("span", { class: "bell-dot", title: "Wants attention" }, ["●"]),
+      this.idChip,
       this.banner,
       this.boardLabel,
       this.subtitle,
@@ -721,6 +740,7 @@ class Tile {
       event.dataTransfer?.setData(SESSION_DRAG_TYPE, this.session.id);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
     });
+    this.idChip.addEventListener("click", () => copyText(this.session.id));
     this.boardLabel.addEventListener("click", () => {
       if (this.boardTask && board && boardTab === this.session.tab) board.reveal(this.boardTask);
     });

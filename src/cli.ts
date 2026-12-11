@@ -18,7 +18,7 @@ import type { SessionInfo } from "./common/protocol.ts";
 import { VERSION } from "./common/version.ts";
 import { BOARD_HELP, cmdBoard } from "./board-cli.ts";
 import { cmdGuide } from "./guide.ts";
-import { cmdBanner, cmdClose, cmdList, cmdNew, cmdRead, cmdSend, cmdShowHide, cmdWait } from "./control.ts";
+import { cmdBanner, cmdClose, cmdList, cmdNew, cmdRead, cmdSend, cmdShowHide, cmdWait, cmdWhoami, noteOtherTab } from "./control.ts";
 
 const PORT_SEARCH = 100;
 const DEFAULT_HOST = "127.0.0.1";
@@ -440,6 +440,7 @@ async function cmdResize(args: string[]): Promise<void> {
       "this daemon predates resizing; restart it with `spectraweaver down --all` (every session ends), then `spectraweaver up`",
     );
   }
+  await noteOtherTab(paths, id);
   const session = await daemonCall<SessionInfo>(paths, {
     op: "resize",
     session: id,
@@ -605,6 +606,9 @@ try {
       break;
     case "board":
       await cmdBoard(args);
+      break;
+    case "whoami":
+      await cmdWhoami(args);
       break;
     case "guide":
       cmdGuide(args);

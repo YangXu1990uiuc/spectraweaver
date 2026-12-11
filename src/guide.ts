@@ -21,6 +21,13 @@ export const GUIDE_LEAD = `spectraweaver guide lead: running a board well
 What goes wrong in practice, and what prevents it. The commands are in
 \`spectraweaver board --help\`.
 
+Your tab
+  A tab is one team: its board, you, your workers. Other tabs are other teams.
+      spectraweaver whoami says which terminal and tab you are. ls lists your tab only, and
+      new puts a terminal in it; --all shows the other tabs' terminals, which are not yours:
+      do not send to them, close them, or put them on your board. A command that is given
+      another tab's terminal says so ("note: ... is in tab ..."): stop and check the id.
+
 Tasks
   One task, one folder, one brief, one report.
       The brief says why the task exists, what is already ruled out, what must not be
@@ -109,6 +116,9 @@ Memory
 
 export const GUIDE_WORKER = `spectraweaver guide worker: working on a task of a board
 
+  spectraweaver whoami says which terminal you are, your tab, your task, and where your
+      coordinator (the board's lead) works. Other tabs are other teams: leave their terminals
+      and their files alone, and report where your own coordinator's brief says.
   Read your brief and the project's rules first. Work only in your task's folder.
   Report in REPORT.md: conclusions first, then the evidence (command, output, path), then
       what is left open. What the coordinator must decide goes at the very top. Say what

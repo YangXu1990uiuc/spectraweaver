@@ -221,7 +221,7 @@ const TASK_OPTIONS = ["status", "note", "ask", "title", "session", "link"] as co
 export function boardStatus(tab: TabView, sessions: readonly SessionView[], now: number): string[] {
   const board = tab.board!;
   const byId = new Map(sessions.map((session) => [session.id, session]));
-  const lines = [`${board.title || `${tab.name} board`}: ${summary(board)}`, ...askLines(board)];
+  const lines = [`${board.title || `${tab.name} board`} (tab ${JSON.stringify(tab.name)}): ${summary(board)}`, ...askLines(board)];
   const stalled = board.tasks.filter((task) => {
     if (task.status !== "wip" || !task.session) return false;
     const session = byId.get(task.session);

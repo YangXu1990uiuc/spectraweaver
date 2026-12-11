@@ -8,7 +8,7 @@
 
 import { resolve } from "node:path";
 import { ownTab } from "./board-cli.ts";
-import { duration, elapsed, fail, flag, parseFlags } from "./cli-args.ts";
+import { duration, elapsed, fail, flag, noArguments, parseFlags } from "./cli-args.ts";
 import { shellQuote } from "./server/agents.ts";
 import type { AgentReply } from "./server/control-api.ts";
 import { daemonCall, daemonHello, serverCall } from "./client.ts";
@@ -94,19 +94,39 @@ export async function cmdList(args: string[]): Promise<void> {
     console.log(JSON.stringify({ sessions: withTasks, tabs: shownTabs, ...(ownTab && !wanted ? { elsewhere } : {}) }, null, 2));
     return;
   }
-  if (sessions.length === 0) console.log(wanted || ownTab ? "no terminals in that tab" : "no terminals");
-  else printSessions(sessions, tabs);
+  // Tab by tab, each under its name, and this terminal's own said to be so: whose terminals are
+  // whose is what an agent among several tabs gets wrong.
+  const home = own ? listed.sessions.find((session) => session.id === own)?.tab : undefined;
+  if (shownTabs.length === 0) console.log(wanted ? "no terminals in that tab" : "no terminals");
+  const ordered = [...shownTabs.filter((tab) => tab.id === home), ...shownTabs.filter((tab) => tab.id !== home)];
+  ordered.forEach((tab, index) => {
+    const inTab = sessions.filter((session) => session.tab === tab.id);
+    if (index > 0) console.log("");
+    console.log(`${tabHeading(tab, home)}: ${inTab.length === 0 ? "no terminals" : `${inTab.length} terminal${inTab.length === 1 ? "" : "s"}`}`);
+    printSessions(inTab, tabs, false);
+  });
+  if (own && sessions.some((session) => session.id === own)) console.log("(* is this terminal)");
   for (const tab of shownTabs) for (const line of askLines(tab.board, shownTabs.length > 1 ? tab.name : undefined)) console.log(line);
-  if (elsewhere > 0) console.log(`(this tab only; ${elsewhere} more terminal${elsewhere === 1 ? " is" : "s are"} in other tabs: --all lists them)`);
+  if (elsewhere > 0) {
+    const others = new Set(listed.sessions.filter((session) => session.tab !== ownTab).map((session) => session.tab)).size;
+    console.log(
+      `(only this terminal's tab; ${elsewhere} more terminal${elsewhere === 1 ? " is" : "s are"} in ${others === 1 ? "another tab" : `${others} other tabs`}: --all lists them)`,
+    );
+  }
 }
 
-/** One line per terminal, in columns: id, tab, what its agent is doing, banner. */
+/** `Tab "Project"`, and whether it is the tab of the terminal the command runs in. */
+function tabHeading(tab: TabView, home: string | undefined): string {
+  return `Tab ${JSON.stringify(tab.name)}${tab.id === home ? " (this terminal's tab)" : ""}`;
+}
+
 /**
- * One line per terminal, in columns: id, tab, what its agent is doing, and its name: on a board,
- * the board's ("T26 Training run", "lead · …"), else its banner or title. A terminal no longer
- * working on a task the board has in progress is marked: nothing will go on with that task.
+ * One line per terminal, in columns: id, its tab (left out under a tab's heading), what its agent
+ * is doing, and its name: on a board, the board's ("T26 Training run", "lead · …"), else its
+ * banner or title. A terminal no longer working on a task the board has in progress is marked:
+ * nothing will go on with that task.
  */
-function printSessions(sessions: readonly SessionView[], tabs: ReadonlyMap<string, TabView>): void {
+function printSessions(sessions: readonly SessionView[], tabs: ReadonlyMap<string, TabView>, tabColumn: boolean): void {
   if (sessions.length === 0) return;
   const own = process.env.SPECTRAWEAVER_SESSION_ID;
   const now = Date.now();
@@ -116,14 +136,14 @@ function printSessions(sessions: readonly SessionView[], tabs: ReadonlyMap<strin
     const state = (session.agent ? agentText(session.agent, now) : stateOf(session)) + (stalled.length > 0 ? `, ${stalled.join(", ")} in progress ⚠` : "");
     return [
       `${session.id}${session.id === own ? "*" : " "}`,
-      tab?.name ?? "",
+      ...(tabColumn ? [tab?.name ?? ""] : []),
       state,
       boardName(tab?.board, session.id, tab?.name ?? "")?.text || session.banner || session.title || session.cwd,
     ];
   });
-  const widths = [0, 1, 2].map((column) => Math.max(...rows.map((row) => row[column]!.length)));
-  for (const row of rows) console.log(row.map((cell, column) => (column < 3 ? cell.padEnd(widths[column]!) : cell)).join("  "));
-  if (own && sessions.some((session) => session.id === own)) console.log("(* is this terminal)");
+  const last = rows[0]!.length - 1;
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
+  for (const row of rows) console.log(row.map((cell, column) => (column < last ? cell.padEnd(widths[column]!) : cell)).join("  "));
 }
 
 /**
@@ -247,7 +267,8 @@ export async function cmdWait(args: string[]): Promise<void> {
     const tabs = new Map(listed.tabs.map((tab) => [tab.id, tab]));
     // A terminal closed meanwhile is gone from the list: it is named by its id.
     const show = (list: string[]) => {
-      printSessions(list.flatMap((id) => sessions.get(id) ?? []), tabs);
+      printSessions(list.flatMap((id) => sessions.get(id) ?? []), tabs, true);
+      if (process.env.SPECTRAWEAVER_SESSION_ID && list.includes(process.env.SPECTRAWEAVER_SESSION_ID)) console.log("(* is this terminal)");
       for (const id of list) if (!sessions.has(id)) console.log(`${id}   closed`);
     };
     const terminalsDone = ids.length > 0 && (all ? reached.length === ids.length : reached.length > 0);
@@ -391,6 +412,75 @@ export function stateOf(session: SessionInfo): string {
   return `exited ${session.exited.signal ?? session.exited.code ?? ""}`.trim();
 }
 
+/**
+ * `whoami`: which terminal the command runs in, its tab, and what the tab's board says of it: its
+ * lead, or the tasks it works on and who leads them. For an agent to know its own place before it
+ * acts on anyone else's.
+ */
+export async function cmdWhoami(args: string[]): Promise<void> {
+  const flags = parseFlags(args, ["json"]);
+  noArguments(flags, "whoami");
+  const own = process.env.SPECTRAWEAVER_SESSION_ID;
+  if (!own) fail("this is not a SpectraWeaver terminal (SPECTRAWEAVER_SESSION_ID is not set): `spectraweaver ls` lists them all");
+  const listed = await serverCall<Listing>(resolvePaths(), "GET", "/api/v1/sessions");
+  if (!listed) fail("tabs are the server's; start it with `spectraweaver up`");
+  const session = listed.sessions.find((candidate) => candidate.id === own);
+  const tab = listed.tabs.find((candidate) => candidate.id === session?.tab);
+  if (!session || !tab) fail(`this terminal says it is ${own}, which the server does not know (a terminal of another instance, or of a daemon since restarted)`);
+  const inTab = listed.sessions.filter((candidate) => candidate.tab === tab.id).length;
+  const board = tab.board;
+  const tasks = tasksOf(board, own);
+  const lead = board?.lead ? listed.sessions.find((candidate) => candidate.id === board.lead) : undefined;
+  if (flag(flags, "json") !== undefined) {
+    const result = {
+      terminal: own,
+      tab: { id: tab.id, name: tab.name, terminals: inTab },
+      elsewhere: listed.sessions.length - inTab,
+      ...(board ? { board: { title: board.title ?? "", lead: board.lead === own, tasks: tasks.map((task) => ({ id: task.id, title: task.title, status: task.status })) } } : {}),
+      ...(lead && lead.id !== own ? { leadTerminal: { id: lead.id, cwd: lead.cwd } } : {}),
+    };
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  const elsewhere = listed.sessions.length - inTab;
+  const others = new Set(listed.sessions.filter((candidate) => candidate.tab !== tab.id).map((candidate) => candidate.tab)).size;
+  console.log(`terminal ${own}, in tab ${JSON.stringify(tab.name)}`);
+  console.log(
+    `this tab has ${inTab} terminal${inTab === 1 ? "" : "s"}` +
+      (elsewhere > 0 ? `; ${others === 1 ? "another tab has" : `${others} other tabs have`} ${elsewhere} more` : ""),
+  );
+  if (!board) {
+    console.log("this tab has no board");
+    return;
+  }
+  const title = JSON.stringify(board.title || `${tab.name} board`);
+  if (board.lead === own) {
+    console.log(`board ${title}: this terminal is its lead`);
+    return;
+  }
+  const mine = tasks.map((task) => `${task.id} ${JSON.stringify(task.title)} (${STATUS_WORDS[task.status]})`);
+  console.log(`board ${title}: ${mine.length > 0 ? `this terminal works on ${mine.join(", ")}` : "no task names this terminal"}`);
+  if (lead) console.log(`its lead is terminal ${lead.id}, in ${lead.cwd}`);
+  else if (board.lead) console.log(`its lead was terminal ${board.lead}, which is closed`);
+}
+
+const STATUS_WORDS: Record<BoardTask["status"], string> = { todo: "to do", wip: "in progress", done: "done", blocked: "blocked" };
+
+/**
+ * Says, on standard error, when the terminal a command names is in another tab than the one the
+ * command runs in: an agent that takes another tab's terminal for one of its own hears so.
+ */
+export async function noteOtherTab(paths: Paths, id: string): Promise<void> {
+  const own = process.env.SPECTRAWEAVER_SESSION_ID;
+  if (!own || own === id) return;
+  const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions").catch(() => undefined);
+  const mine = listed?.sessions.find((session) => session.id === own)?.tab;
+  const theirs = listed?.sessions.find((session) => session.id === id)?.tab;
+  if (!listed || !mine || !theirs || mine === theirs) return;
+  const name = (tab: string) => JSON.stringify(listed.tabs.find((candidate) => candidate.id === tab)?.name ?? tab);
+  console.error(`note: ${id} is in tab ${name(theirs)}, not in this terminal's tab ${name(mine)}`);
+}
+
 export async function cmdNew(args: string[]): Promise<void> {
   const flags = parseFlags(args, ["size", "cwd", "tab", "banner", "show"], { freeText: true });
   const match = /^(\d+)x(\d+)$/i.exec(flag(flags, "size") ?? `${NEW_TERMINAL_SIZE.cols}x${NEW_TERMINAL_SIZE.rows}`);
@@ -412,6 +502,12 @@ export async function cmdNew(args: string[]): Promise<void> {
   const created = await serverCall<{ session: SessionView }>(paths, "POST", "/api/v1/sessions", request);
   if (created) {
     console.log(created.session.id);
+    // Where it went, when nothing said: not run in a terminal, it has no tab of its own to land in.
+    if (request.tab === undefined) {
+      const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions").catch(() => undefined);
+      const tab = listed?.tabs.find((candidate) => candidate.id === created.session.tab);
+      if (tab) console.error(`note: created in the first tab, ${JSON.stringify(tab.name)}: this is not a SpectraWeaver terminal, whose tab it would join; --tab NAME says where`);
+    }
     return;
   }
   if (flag(flags, "tab") || request.banner) fail("--tab and --banner need the server; start it with `spectraweaver up`");
@@ -432,6 +528,7 @@ export async function cmdRead(args: string[]): Promise<void> {
   const lines = flag(flags, "lines");
   if (lines !== undefined && !/^[1-9]\d*$/.test(lines)) fail("--lines must be a positive number");
   const paths = resolvePaths();
+  await noteOtherTab(paths, id);
   if (flag(flags, "reply") !== undefined) {
     if (lines !== undefined) fail("--reply prints the agent's latest reply, not lines of the screen: give one or the other");
     const reply = await serverCall<AgentReply>(paths, "GET", `/api/v1/sessions/${encodeURIComponent(id)}/reply`);
@@ -462,6 +559,7 @@ export async function cmdSend(args: string[]): Promise<void> {
   let text = words.length === 1 && words[0] === "-" ? (await Bun.stdin.text()).replace(/\r?\n$/, "") : words.join(" ");
   const paths = resolvePaths();
   await existing(paths, id);
+  await noteOtherTab(paths, id);
   // Input is not answered; the list request after it is, once the input is in the terminal.
   const input = (data: string) => daemonCall<SessionInfo[]>(paths, { op: "list" }, [{ op: "input", session: id, data }]);
   if (text) {
@@ -486,6 +584,7 @@ export async function cmdBanner(args: string[]): Promise<void> {
     banner: words.join(" "),
   });
   if (!updated) fail("banners are kept by the server; start it with `spectraweaver up`");
+  await noteOtherTab(resolvePaths(), id);
   // On a board, the board names it, and its window shows that rather than the banner.
   const listed = await serverCall<Listing>(resolvePaths(), "GET", "/api/v1/sessions");
   const tab = listed?.tabs.find((candidate) => candidate.id === updated.session.tab);
@@ -503,6 +602,7 @@ export async function cmdShowHide(args: string[], hidden: boolean): Promise<void
     hidden,
   });
   if (!updated) fail("windows are kept by the server; start it with `spectraweaver up`");
+  await noteOtherTab(resolvePaths(), id);
 }
 
 export async function cmdClose(args: string[]): Promise<void> {
@@ -510,6 +610,7 @@ export async function cmdClose(args: string[]): Promise<void> {
   if (!id || extra !== undefined) fail("usage: spectraweaver close ID");
   const paths = resolvePaths();
   await existing(paths, id);
+  await noteOtherTab(paths, id); // before it is gone
   await daemonCall<null>(paths, { op: "close", session: id });
 }
 

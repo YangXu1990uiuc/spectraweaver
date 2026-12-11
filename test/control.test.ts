@@ -149,7 +149,8 @@ test("terminals opened from the command line land in their tab, and their agents
   expect(await cli("read", id)).toContain("claude (fake) working on");
   const table = await cli("ls");
   expect(table).toContain(id);
-  expect(table).toMatch(/Workers\s+claude idle\s+w1/);
+  // Under its tab's name.
+  expect(table).toMatch(/Tab "Workers": 1 terminal\n\S+\s+claude idle\s+w1/);
 
   await cli("send", id, "/busy");
   await eventually(() => agentOf(id), (agent) => expectAgent(agent, { activity: "working" }), "claude working");
@@ -167,7 +168,7 @@ test("terminals opened from the command line land in their tab, and their agents
   expect(await cli("ls")).toContain("claude stopped: at capacity");
   await cli("send", id, "carry on");
   await eventually(() => agentOf(id), (agent) => expectAgent(agent, { activity: "idle", model: "claude-fake-1" }), "claude idle again, its model known");
-  expect(await cli("ls")).toMatch(/Workers\s+claude\/fake-1 idle/);
+  expect(await cli("ls")).toMatch(/Tab "Workers": 1 terminal\n\S+\s+claude\/fake-1 idle/);
   // Its latest reply alone: both parts of the message, without the rest of the screen.
   expect(await cli("read", id, "--reply")).toBe("done\n\n(you said: carry on)\n");
 
@@ -370,11 +371,20 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   // The board names the terminals it gives tasks: ls (and their windows) show that, not banners.
   // A plain shell no longer working on its task in progress is marked.
   // T2 is done: the worker is named by it, ticked, and nothing is marked.
-  expect((await run(["ls"], undefined, asLead)).out).toMatch(new RegExp(`${worker}\\s+Project\\s+shell\\s+✓ T2 Refresh API`));
+  expect((await run(["ls"], undefined, asLead)).out).toMatch(new RegExp(`${worker}\\s+shell\\s+✓ T2 Refresh API`));
   await run(["board", "update", "T2", "--status", "wip"], undefined, asLead);
   const named = (await run(["ls"], undefined, asLead)).out;
-  expect(named).toMatch(new RegExp(`${worker}\\s+Project\\s+shell, T2 in progress ⚠\\s+T2 Refresh API`));
-  expect(named).toMatch(new RegExp(`${lead}\\*?\\s+Project\\s+\\S+.*lead · Login refactor`));
+  expect(named).toMatch(new RegExp(`${worker}\\s+shell, T2 in progress ⚠\\s+T2 Refresh API`));
+  expect(named).toMatch(new RegExp(`${lead}\\*\\s+\\S+.*lead · Login refactor`));
+  // whoami: each one's place on the board, and for a worker where its lead is.
+  const leadIs = (await run(["whoami"], undefined, asLead)).out.split("\n");
+  expect(leadIs[0]).toBe(`terminal ${lead}, in tab "Project"`);
+  expect(leadIs[1]).toMatch(/^this tab has 4 terminals/);
+  expect(leadIs[2]).toBe('board "Login refactor": this terminal is its lead');
+  const workerIs = (await run(["whoami"], undefined, { SPECTRAWEAVER_SESSION_ID: worker })).out.split("\n");
+  expect(workerIs[0]).toBe(`terminal ${worker}, in tab "Project"`);
+  expect(workerIs[2]).toBe('board "Login refactor": this terminal works on T2 "Refresh API" (in progress)');
+  expect(workerIs[3]).toMatch(new RegExp(`^its lead is terminal ${lead}, in /`));
   const listedTasks = (JSON.parse((await run(["ls", "--json"], undefined, asLead)).out) as { sessions: Array<SessionView & { tasks?: unknown }> }).sessions;
   expect(listedTasks.find((session) => session.id === worker)?.tasks).toEqual([{ id: "T2", status: "wip" }]);
   const noted = await run(["banner", worker, "w1 again"], undefined, asLead);
@@ -406,7 +416,7 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   const asking = "Waiting for the person to decide:\n  T3 Login page: Keep the old page for a release?";
   expect((await run(["ls"], undefined, asLead)).out).toContain(asking);
   const overview = (await run(["board", "status"], undefined, asLead)).out;
-  expect(overview).toMatch(/^Login refactor: 6 tasks: /);
+  expect(overview).toMatch(/^Login refactor \(tab "Project"\): 6 tasks: /);
   expect(overview).toContain(asking);
   expect(overview).toContain("T4 Migration: terminal ffffffff: closed");
   expect(overview).toContain("note: refresh API merged");
@@ -496,17 +506,57 @@ test("ls from a terminal lists its own tab, and says how many it leaves out; --a
   const scoped = (await run(["ls"], undefined, fromHere)).out;
   expect(scoped).toContain(here);
   expect(scoped).not.toContain(there);
-  expect(scoped).toMatch(/\(this tab only; \d+ more terminals? (is|are) in other tabs: --all lists them\)/);
+  expect(scoped.split("\n").slice(0, 3)).toEqual([`Tab "Here" (this terminal's tab): 1 terminal`, `${here}*  shell  ${project}`, "(* is this terminal)"]);
+  expect(scoped).toMatch(/\(only this terminal's tab; \d+ more terminals? (is|are) in (another tab|\d+ other tabs): --all lists them\)/);
   const json = JSON.parse((await run(["ls", "--json"], undefined, fromHere)).out) as { sessions: SessionView[]; tabs: TabView[]; elsewhere: number };
   expect(json.sessions.map((session) => session.id)).toEqual([here]);
   expect(json.tabs.map((tab) => tab.name)).toEqual(["Here"]);
   expect(json.elsewhere).toBeGreaterThan(0);
-  expect((await run(["ls", "--all"], undefined, fromHere)).out).toContain(there);
-  expect((await run(["ls", "--tab", "there"], undefined, fromHere)).out).toContain(there);
+  // Every tab under its name, this terminal's own first and said to be so.
+  const everything = (await run(["ls", "--all"], undefined, fromHere)).out;
+  expect(everything.startsWith(`Tab "Here" (this terminal's tab): 1 terminal\n${here}*`)).toBe(true);
+  expect(everything).toContain(`\n\nTab "There": 1 terminal\n${there}   shell`);
+
+  // whoami: this terminal, its tab, and that the others are not its tab's.
+  const who = (await run(["whoami"], undefined, fromHere)).out.split("\n");
+  expect(who[0]).toBe(`terminal ${here}, in tab "Here"`);
+  expect(who[1]).toMatch(/^this tab has 1 terminal; (another tab has|\d+ other tabs have) \d+ more$/);
+  expect(who[2]).toBe("this tab has no board");
+  const whoJson = JSON.parse((await run(["whoami", "--json"], undefined, fromHere)).out) as { terminal: string; tab: { name: string; terminals: number }; elsewhere: number };
+  expect([whoJson.terminal, whoJson.tab.name, whoJson.tab.terminals]).toEqual([here, "Here", 1]);
+  expect(whoJson.elsewhere).toBeGreaterThan(0);
+  const nowhere = await run(["whoami"]);
+  expect(nowhere.code).toBe(1);
+  expect(nowhere.err).toContain("this is not a SpectraWeaver terminal");
+  expect((await run(["whoami"], undefined, { SPECTRAWEAVER_SESSION_ID: "00000000" })).err).toContain("which the server does not know");
+
+  // A command given another tab's terminal says so; one given its own tab's, or its own, does not.
+  const note = `note: ${there} is in tab "There", not in this terminal's tab "Here"\n`;
+  expect((await run(["read", there], undefined, fromHere)).err).toBe(note);
+  expect((await run(["send", there, "--no-enter", "x"], undefined, fromHere)).err).toBe(note);
+  expect((await run(["banner", there, "theirs"], undefined, fromHere)).err).toBe(note);
+  expect((await run(["read", here], undefined, fromHere)).err).toBe("");
+  expect((await run(["read", there])).err).toBe("");
+  const sibling = (await run(["new", "--cwd", project], undefined, fromHere)).out.trim();
+  expect((await run(["send", sibling, "--no-enter", "x"], undefined, fromHere)).err).toBe("");
+  const closed = await run(["close", there], undefined, fromHere);
+  expect([closed.code, closed.err]).toEqual([0, note]);
+  await cli("close", sibling);
+
+  // A terminal made where no terminal's tab says where it goes: it says where it went.
+  const stray = await run(["new", "--cwd", project]);
+  expect(stray.err).toMatch(/^note: created in the first tab, "[^"]+": this is not a SpectraWeaver terminal, whose tab it would join; --tab NAME says where\n$/);
+  await cli("close", stray.out.trim());
+  const placed = await run(["new", "--tab", "There", "--cwd", project]);
+  expect(placed.err).toBe("");
+  const other = placed.out.trim();
+  expect((await run(["ls", "--tab", "there"], undefined, fromHere)).out).toBe(`Tab "There": 1 terminal\n${other}   shell  ${project}\n`);
   expect((await run(["ls", "--tab", "There", "--all"], undefined, fromHere)).err).toContain("--tab or --all, not both");
-  // Outside SpectraWeaver's terminals: every tab, as before.
-  expect(await cli("ls")).toContain(there);
-  for (const id of [here, there]) await cli("close", id);
+  // Outside SpectraWeaver's terminals: every tab, none of them its own.
+  const outside = await cli("ls");
+  expect(outside).toContain('Tab "There": 1 terminal');
+  expect(outside).not.toContain("this terminal's tab");
+  for (const id of [here, other]) await cli("close", id);
 });
 
 test("commands say plainly what is wrong", async () => {

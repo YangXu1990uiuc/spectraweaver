@@ -345,7 +345,7 @@ test("a question for the person is part of what a task says, and the overview pu
     { id: "spare", tab: "tab1", banner: "scratch", exited: null },
   ] as unknown as SessionView[];
   expect(boardStatus(tab, sessions, NOW)).toEqual([
-    "Login refactor: 4 tasks: 1 done, 2 wip, 1 blocked",
+    `Login refactor (tab "Project"): 4 tasks: 1 done, 2 wip, 1 blocked`,
     "",
     "Waiting for the person to decide:",
     "  T3 Login page: Keep the old page for a release?",
