@@ -91,6 +91,27 @@ test("a conversation is found by id, with its directory", () => {
   expect(conversations.find("claude", ids.codex)).toBeUndefined();
 });
 
+test("a conversation whose file appears a moment after it was first looked for is found at the next look", async () => {
+  // An agent just started shows up before it has written its file. Not being in a list read a
+  // moment ago is no proof the file is not there: counted as a miss, it stayed unfound for ten
+  // seconds, and the agent without its transcript and its model.
+  const fresh = new Conversations({ claude: join(root, "claude"), codex: join(root, "codex") });
+  const late = "66666666-6666-4666-8666-666666666666";
+  expect(fresh.find("claude", late)).toBeUndefined();
+  file(join(claude, `${late}.jsonl`), lines({ type: "user", cwd: "/work/repo", sessionId: late, message: { content: "hello" } }), 0);
+  expect(fresh.find("claude", late)).toBeUndefined(); // the list at hand is too fresh to read again
+  await Bun.sleep(1100);
+  expect(fresh.find("claude", late)?.path).toContain(late);
+  // One that is really not there is not looked for on every poll: found missing in a list read
+  // for it, it stays so for a while, whatever appears meanwhile.
+  const never = "55555555-5555-4555-8555-555555555555";
+  await Bun.sleep(1100);
+  expect(fresh.find("claude", never)).toBeUndefined();
+  file(join(claude, `${never}.jsonl`), lines({ type: "user", cwd: "/work/repo", sessionId: never, message: { content: "hello" } }), 0);
+  await Bun.sleep(1100);
+  expect(fresh.find("claude", never)).toBeUndefined();
+});
+
 test("the agents' directories come from the environment, or the home directory", () => {
   expect(agentDirs({ CLAUDE_CONFIG_DIR: "/c", CODEX_HOME: "/x" })).toEqual({ claude: "/c", codex: "/x" });
   expect(agentDirs({}).claude).toMatch(/\.claude$/);

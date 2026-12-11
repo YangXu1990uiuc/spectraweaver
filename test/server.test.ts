@@ -494,16 +494,20 @@ test("if the token file goes missing, nothing signs in (no empty-token fallback)
 
 test("a new terminal can start in the current directory of another one", async () => {
   const tab = await Tab.open();
-  await tab.next((m) => m.t === "sessions");
+  // The terminals of the tests before are still there, and the server sends one again whenever
+  // its state changes: the one created here is the one that was not there before.
+  const { sessions: there } = await tab.next<{ t: "sessions"; sessions: SessionView[] }>((m) => m.t === "sessions");
+  const before = new Set(there.map((session) => session.id));
+  const created = (m: ServerMessage) => m.t === "session" && !before.has(m.session.id);
   tab.send({ t: "create", cols: 80, rows: 24 });
-  const { session: first } = await tab.next<{ t: "session"; session: SessionView }>((m) => m.t === "session");
+  const { session: first } = await tab.next<{ t: "session"; session: SessionView }>(created);
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "sw-cwd-")));
   tab.send({ t: "input", session: first.id, data: `cd ${dir}\r` });
   await until(() => processCwd(first.pid) === dir, "the shell to change directory");
 
   tab.send({ t: "create", cols: 80, rows: 24, cwdOf: first.id });
   const { session: second } = await tab.next<{ t: "session"; session: SessionView }>(
-    (m) => m.t === "session" && m.session.id !== first.id,
+    (m) => created(m) && m.t === "session" && m.session.id !== first.id,
   );
   expect(second.cwd).toBe(dir);
   await until(() => processCwd(second.pid) === dir, "the new shell to start there");

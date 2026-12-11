@@ -52,6 +52,8 @@ const LABEL_MAX = 160;
 const LIST_TTL_MS = 10_000;
 /** How long a conversation not found is taken as absent. */
 const MISS_TTL_MS = 10_000;
+/** A list of the conversations' files this old is read again for one that is not in it. */
+const RELIST_AFTER_MS = 1000;
 
 interface Head {
   cwd: string;
@@ -128,10 +130,13 @@ export class Conversations {
   }
 
   /**
-   * A conversation's file. One found before is just looked at again; one not in the list is
-   * looked for again if the list is more than a second old, and one not found at all is not
-   * looked for again for MISS_TTL_MS (an agent keeping its files elsewhere would otherwise have
-   * every file listed on every poll).
+   * A conversation's file. One found before is just looked at again. One not in the list is
+   * looked for in a list read anew, if the one at hand is more than a second old; not found in
+   * that either, it is not looked for again for MISS_TTL_MS (an agent keeping its files elsewhere
+   * would otherwise have every file listed on every poll). One not in a list read less than a
+   * second ago is only not found yet: an agent just started writes its file a moment after it
+   * shows up, and counting that as a miss left it without its transcript, and so without its
+   * model, for ten seconds.
    */
   find(agent: AgentName, id: string): ConversationFile | undefined {
     const lower = id.toLowerCase();
@@ -150,8 +155,11 @@ export class Conversations {
     if (missed !== undefined && Date.now() - missed < MISS_TTL_MS) return undefined;
     const lookup = () => this.files().find((file) => file.agent === agent && file.id === lower);
     let found = lookup();
-    if (!found && this.listed && Date.now() - this.listed.at >= 1000) {
-      this.refresh();
+    if (!found) {
+      // Too fresh a list to read again now, and too old to prove the file is not there.
+      if (this.listed && Date.now() - this.listed.at < RELIST_AFTER_MS) return undefined;
+      // Read anew for this lookup; what else was not found stays not found for its time.
+      this.listed = null;
       found = lookup();
     }
     if (found) {
