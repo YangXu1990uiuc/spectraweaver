@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { writeFileAtomic } from "../common/files.ts";
 import type { Revival } from "./revival.ts";
 import {
+  type Alarm,
   type Board,
   type Frame,
   GRID_PATTERN,
@@ -27,6 +28,8 @@ interface SessionMeta {
   revival?: Revival;
   /** The terminal was lost when its daemon stopped, and waits to be restored or forgotten. */
   lost?: true;
+  /** A reminder typed into it whenever its agent has sat idle for a set time. */
+  alarm?: Alarm;
 }
 
 interface MetaFile {
@@ -161,6 +164,8 @@ export class MetaStore {
       banner: lost.banner,
       frame: lost.frame,
       hidden: lost.hidden,
+      // A coordinator restored after a reboot keeps its alarm, counted from now.
+      alarm: lost.alarm && { ...lost.alarm, setAt: Date.now(), firedAt: undefined },
     });
     this.forget(lostId);
   }
@@ -182,6 +187,21 @@ export class MetaStore {
 
   hiddenOf(sessionId: string): boolean {
     return this.data.sessions[sessionId]?.hidden === true;
+  }
+
+  alarmOf(sessionId: string): Alarm | undefined {
+    const alarm = this.data.sessions[sessionId]?.alarm;
+    // Checked, as meta.json can be edited by hand.
+    return alarm && typeof alarm.everyMs === "number" && alarm.everyMs > 0 && typeof alarm.text === "string" && typeof alarm.setAt === "number" ? alarm : undefined;
+  }
+
+  setAlarm(sessionId: string, alarm: Alarm | undefined): void {
+    this.patchSession(sessionId, { alarm });
+  }
+
+  /** The terminals that have an alarm. */
+  alarmed(): string[] {
+    return Object.keys(this.data.sessions).filter((id) => this.alarmOf(id) !== undefined && !this.data.sessions[id]!.lost);
   }
 
   /** Puts a session's window away, or brings it back. */

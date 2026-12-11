@@ -41,7 +41,8 @@ export interface Control {
    * Changes a terminal's banner or tab, or puts its window away (only in a tab with a board, which
    * brings it back; an Error says so otherwise); null if there is no such terminal.
    */
-  update(id: string, patch: { banner?: string; tab?: string; hidden?: boolean }): SessionView | null;
+  /** `alarm`: as parseAlarm takes it, or null to turn it off. */
+  update(id: string, patch: { banner?: string; tab?: string; hidden?: boolean; alarm?: unknown }): SessionView | null;
   /** A tab, with its board if it has one; null if no tab has that name or id. */
   board(tab: string): TabView | null;
   /** Sets a tab's board (a name no tab has makes a tab); throws BoardError if the board is not valid. */
@@ -122,6 +123,7 @@ export function controlRoutes(control: Control, token: () => string | null, host
             banner: string(input.banner),
             tab: string(input.tab),
             hidden: typeof input.hidden === "boolean" ? input.hidden : undefined,
+            ...("alarm" in input ? { alarm: input.alarm } : {}),
           });
           return session ? Response.json({ session }) : new Response(`no such session: ${request.params.id}`, { status: 404 });
         } catch (error) {

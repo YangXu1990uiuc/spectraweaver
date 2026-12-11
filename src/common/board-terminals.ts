@@ -37,6 +37,25 @@ export function boardName(board: Board | undefined, sessionId: string, tabName: 
   return { text: `✓ ${last.id} ${last.title}`, task: last.id };
 }
 
+/**
+ * The open questions on a board: those for the person (put by the board's lead, or from no
+ * terminal), and those workers put to the lead. A worker that needs an answer says so on its
+ * task, where its lead and the person see it, and not at the end of a reply nobody reads.
+ */
+export function questions(board: Board | undefined): { person: BoardTask[]; lead: BoardTask[] } {
+  const asking = (board?.tasks ?? []).filter((task) => task.ask);
+  const fromWorker = (task: BoardTask) => task.askBy !== undefined && task.askBy !== board?.lead;
+  return { person: asking.filter((task) => !fromWorker(task)), lead: asking.filter(fromWorker) };
+}
+
+/** How long a task done stays in view; after that it is put by, on the board and in `board status`. */
+export const DONE_KEPT_MS = 24 * 3600_000;
+
+/** A task done long enough ago to be put by. One whose time is not known stays. */
+export function putBy(task: BoardTask, now: number): boolean {
+  return task.status === "done" && task.updatedAt !== undefined && now - task.updatedAt > DONE_KEPT_MS;
+}
+
 /** The tasks in progress of a terminal whose agent has stopped working: nothing will go on with them. */
 export function stalledTasks(board: Board | undefined, sessionId: string): BoardTask[] {
   return tasksOf(board, sessionId).filter((task) => task.status === "wip");

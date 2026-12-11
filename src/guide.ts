@@ -33,9 +33,11 @@ Tasks
       The brief says why the task exists, what is already ruled out, what must not be
       touched, what "done" is as a check someone can run, and how to report. If you cannot
       write that, the task is not ready to hand out. Start the worker on it with its first
-      prompt and name its terminal on the task:
-        spectraweaver new --cwd DIR -- claude "run \`spectraweaver guide worker\`, then read tasks/T2/BRIEF.md"
-        spectraweaver board update T2 --status wip --session ID
+      prompt, for its task, so that the task names its terminal from the start:
+        spectraweaver new --task T2 --cwd DIR -- claude "run \`spectraweaver guide worker\`, then read tasks/T2/BRIEF.md"
+      A task that names no terminal opens none when the person double-clicks it and shows
+      no state, though one works on it: board status lists such tasks. Name the terminal of
+      one already running with board update T2 --session ID.
   Work and results go through files, not send.
       Text sent to a terminal is typed into its input box, in the middle of whatever a
       person is typing there, and goes off with the person's half-written message. So a
@@ -62,9 +64,25 @@ The board
       conversation only, and do not start the work it decides while it is open. Once the
       person has answered, close it (--ask "") and put the answer in the note. A new
       direction is such a question; more of an agreed direction is not.
+  Workers' questions are on the board too, apart from the person's.
+      A worker that needs an answer puts it on its task (--ask); ls, board status and a
+      wait that returns list those under "Workers ask the lead". Answer the worker, then
+      close the question (--ask ""). One only the person can answer: ask it again yourself,
+      and it moves to the person's list. A worker that stopped without asking may have
+      asked in its reply all the same: board status shows how the last reply of each
+      stopped worker ends.
+  A task is done when its "done" check passes, not when a phase of it is over.
+      Close what is over: board update ID --status done --close-terminal closes the
+      worker's terminal with it, board rm ID removes a task nobody needs to see again.
+      Tasks done more than a day ago are put by on the board by themselves.
   A note is one line on where the task stands now. Conclusions go in the report.
 
 Waking up
+  Set an alarm, once.
+        spectraweaver alarm --every 30m
+      Whenever you have sat idle that long, a reminder to patrol is typed into your
+      terminal, for ever, whatever you forget: it does not depend on your starting anything
+      before you end a turn. It is the backstop; the wait below is what wakes you in time.
   Something must wake you.
       An agent that has gone idle wakes only when told to, and so do you. Before you end a
       turn with work still out, start \`spectraweaver wait --board\` with your own background
@@ -123,13 +141,19 @@ export const GUIDE_WORKER = `spectraweaver guide worker: working on a task of a 
   Report in REPORT.md: conclusions first, then the evidence (command, output, path), then
       what is left open. What the coordinator must decide goes at the very top. Say what
       you changed outside the brief, and what you did not verify.
-  When you are done, mark your own task, then stop:
+  Nobody reads your terminal. What you say only in a reply is not said.
+      Whenever you stop, for whatever reason, first put where you stand on your task:
+        spectraweaver board update ID --note "one line: what is done, what is next"
+  When you are done (the brief's "done" check passes, not a phase of it), mark your own
+      task, then stop:
         spectraweaver board update ID --status done --note "one line"
       The coordinator is woken by that and reads your report. Never send into the
       coordinator's terminal.
-  When you need something decided, do not guess and do not wait in silence:
-        spectraweaver board update ID --status blocked --note "what must be decided, and where the details are"
-      then stop. The coordinator is woken by that too.
+  When you need an answer or a go-ahead, never end your turn on the question in your reply
+      ("say go and I'll...", "option 1, 2 or 3?"): nobody will see it, and you will sit
+      there for days. Put the question on your task, then stop:
+        spectraweaver board update ID --status blocked --ask "the question, the options, what you recommend"
+      It shows on the board, and the coordinator is woken by it. Do not guess instead.
   Start a long job with your own background run (Claude Code's run_in_background): you
       count as working meanwhile, and are woken when it ends.
   A job that must outlive you (setsid, nohup) needs a watcher, or nobody will wake you to

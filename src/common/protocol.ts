@@ -132,6 +132,17 @@ export interface SessionView extends SessionInfo {
   hidden?: boolean;
   /** Its shell waits at a prompt: no program runs in it. Absent when unknown. */
   atPrompt?: boolean;
+  /** A reminder typed into it whenever its agent has sat idle for a set time, if one is set. */
+  alarm?: Alarm;
+}
+
+/** A terminal's alarm (`spectraweaver alarm`): `text` is typed in each time its agent has been idle for `everyMs`. */
+export interface Alarm {
+  everyMs: number;
+  text: string;
+  /** When it was set, and when it last came (ms since the epoch). */
+  setAt: number;
+  firedAt?: number;
 }
 
 /**
@@ -265,6 +276,11 @@ export interface BoardTask {
   /** A question only the person can answer, open until the coordinator removes it; the board sets such tasks apart. */
   ask?: string;
   /**
+   * The terminal that put the question, if one did. Its lead's question (or one from no terminal)
+   * is for the person; a question from any other terminal is a worker's, for the lead.
+   */
+  askBy?: string;
+  /**
    * When the task last changed (ms since the epoch), and from which terminal: stamped by the
    * server when a set or an update changes it, never taken from what an agent sends.
    */
@@ -337,6 +353,10 @@ export type ClientMessage =
   | { t: "forget"; ids: string[] }
   /** Asks for the agents' recent conversations. */
   | { t: "conversations" }
+  /** The person says which terminal works on a task of a tab's board. */
+  | { t: "task-session"; tab: string; task: string; session: string }
+  /** Turns a terminal's alarm off (`spectraweaver alarm` sets one). */
+  | { t: "alarm-off"; session: string }
   /** Answered with `pong` once the daemon has answered the server: how long a key's way takes. */
   | { t: "ping"; n: number };
 

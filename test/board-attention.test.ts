@@ -1,0 +1,109 @@
+// Copyright 2026 The SpectraWeaver Authors
+// SPDX-License-Identifier: Apache-2.0
+// Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
+
+import { expect, test } from "bun:test";
+import { DONE_KEPT_MS, putBy, questions } from "../src/common/board-terminals.ts";
+import type { AgentStatus, Board, BoardTask, SessionView } from "../src/common/protocol.ts";
+import { attention, boardAlarms, needing } from "../src/web/board-attention.ts";
+
+const NOW = 1_800_000_000_000;
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+
+function terminal(id: string, more: Partial<SessionView> = {}): SessionView {
+  return { id, cmd: null, cwd: "/w", cols: 80, rows: 24, pid: 1, createdAt: 0, title: "", exited: null, banner: "", tab: "t", color: "#fff", ...more };
+}
+const agent = (activity: AgentStatus["activity"], more: Partial<AgentStatus> = {}): AgentStatus => ({ name: "claude", activity, ...more });
+const task = (more: Partial<BoardTask> & { id: string }): BoardTask => ({ title: more.id, status: "wip", ...more });
+const board = (tasks: BoardTask[]): Board => ({ title: "B", tasks, updatedAt: NOW, lead: "lead" });
+const why = (t: BoardTask, session?: SessionView) => attention(t, board([t]), session, NOW);
+
+test("a task in progress whose worker sits idle needs someone; one at work, to do, or done does not", () => {
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("working") }))).toBeNull();
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("working", { reason: "a shell in background" }) }))).toBeNull();
+  // Idle for hours on a task the board calls in progress: the case nobody saw.
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - 3 * HOUR }) }))).toMatchObject({ tone: "amber", label: "idle 3h", since: NOW - 3 * HOUR });
+  // Between two steps it is idle for a moment: not yet.
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - 20_000 }) }))).toBeNull();
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("idle") }))).toMatchObject({ tone: "amber", label: "idle" });
+  // Idle is how a worker with nothing in progress should be.
+  expect(why(task({ id: "T1", status: "todo", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - 3 * HOUR }) }))).toBeNull();
+  expect(why(task({ id: "T1", status: "done", session: "a" }), terminal("a", { agent: agent("stopped", { reason: "usage limit" }) }))).toBeNull();
+  expect(why(task({ id: "T1", status: "todo" }))).toBeNull();
+});
+
+test("what will not go on at all is red: a terminal closed or with nothing running, an agent stopped by an error", () => {
+  expect(why(task({ id: "T1", session: "gone" }))).toMatchObject({ tone: "red", label: "terminal closed" });
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { exited: { code: 0, signal: null, at: NOW - HOUR } }))).toMatchObject({ tone: "red", label: "terminal exited" });
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { atPrompt: true }))).toMatchObject({ tone: "red", label: "not running" });
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { atPrompt: false }))).toBeNull();
+  // A terminal closed under a task not in progress is nothing.
+  expect(why(task({ id: "T1", status: "todo", session: "gone" }))).toBeNull();
+  const limit = agent("stopped", { reason: "usage limit", detail: "resets 11pm", resetsAt: NOW - MIN, since: NOW - HOUR });
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: limit }))).toEqual({ tone: "red", label: "stopped: usage limit, lifted", text: "resets 11pm", since: NOW - HOUR, own: true });
+  // Its window shows that too; a dialog open likewise, in amber.
+  expect(why(task({ id: "T1", status: "todo", session: "a" }), terminal("a", { agent: agent("waiting", { reason: "needs approval", detail: "rm -rf build?" }) }))).toMatchObject({
+    tone: "amber",
+    label: "needs approval",
+    text: "rm -rf build?",
+    own: true,
+  });
+});
+
+test("what was said on the task: a question for the person before all, a worker's for its lead, blocked, no terminal named", () => {
+  const stopped = terminal("a", { agent: agent("stopped", { reason: "at capacity" }) });
+  // The lead's question (or one from no terminal) is the person's, whatever else is the matter.
+  expect(why(task({ id: "T1", session: "a", ask: "Ship?", askBy: "lead", updatedAt: 5 }), stopped)).toEqual({ tone: "you", label: "asks you", text: "Ship?", said: true, since: 5 });
+  expect(why(task({ id: "T1", status: "done", ask: "Ship?" }))).toMatchObject({ tone: "you" });
+  // A worker's is its lead's: said rather than "idle", as that is why it sits idle.
+  const waits = terminal("w", { agent: agent("idle", { since: NOW - 2 * HOUR }) });
+  expect(why(task({ id: "T1", status: "blocked", session: "w", ask: "A or B?", askBy: "w" }), waits)).toMatchObject({ tone: "amber", label: "asks the lead", text: "A or B?" });
+  expect(why(task({ id: "T1", status: "blocked", session: "w", note: "waits for the GPU" }), waits)).toMatchObject({ tone: "amber", label: "blocked", text: "waits for the GPU" });
+  // But what SpectraWeaver sees for itself comes first: its agent stopped on an error.
+  expect(why(task({ id: "T1", status: "blocked", session: "a", ask: "A or B?", askBy: "a" }), stopped)).toMatchObject({ tone: "red", label: "stopped: at capacity" });
+  expect(why(task({ id: "T1" }))).toMatchObject({ tone: "amber", label: "no terminal named", minor: true });
+  expect(questions(board([task({ id: "T1", ask: "p" }), task({ id: "T2", ask: "p2", askBy: "lead" }), task({ id: "T3", ask: "w", askBy: "w" }), task({ id: "T4" })]))).toMatchObject({
+    person: [{ id: "T1" }, { id: "T2" }],
+    lead: [{ id: "T3" }],
+  });
+});
+
+test("the list has the person's first, then what will not go on, the longest first; the counts leave housekeeping out", () => {
+  const sessions = new Map(
+    [
+      terminal("idle3", { agent: agent("idle", { since: NOW - 3 * HOUR }) }),
+      terminal("idle1", { agent: agent("idle", { since: NOW - HOUR }) }),
+      terminal("stop", { agent: agent("stopped", { reason: "at capacity", since: NOW - 10 * MIN }) }),
+      terminal("busy", { agent: agent("working") }),
+    ].map((session) => [session.id, session]),
+  );
+  const b = board([
+    task({ id: "T1", session: "idle1" }),
+    task({ id: "T2" }),
+    task({ id: "T3", session: "busy" }),
+    task({ id: "T4", session: "idle3" }),
+    task({ id: "T5", session: "gone" }),
+    task({ id: "T6", session: "stop" }),
+    task({ id: "T7", status: "todo", ask: "Which?" }),
+    task({ id: "T8", status: "done" }),
+  ]);
+  expect(needing(b, sessions, NOW).map(({ task: t, why: w }) => `${t.id} ${w.label}`)).toEqual([
+    "T7 asks you",
+    "T6 stopped: at capacity",
+    "T5 terminal closed",
+    "T4 idle 3h",
+    "T1 idle 1h",
+    "T2 no terminal named",
+  ]);
+  // The agent that stopped shows on its own window; the tab's mark counts the others on top.
+  expect(boardAlarms({ id: "t", name: "T", color: "#fff", grid: "2x2", board: b }, sessions, NOW)).toEqual({ red: 2, amber: 2, unshown: 3, asks: 1 });
+  expect(needing(undefined, sessions, NOW)).toEqual([]);
+});
+
+test("a task done more than a day ago is put by; one whose time is not known stays", () => {
+  expect(putBy(task({ id: "T1", status: "done", updatedAt: NOW - DONE_KEPT_MS - 1 }), NOW)).toBe(true);
+  expect(putBy(task({ id: "T1", status: "done", updatedAt: NOW - HOUR }), NOW)).toBe(false);
+  expect(putBy(task({ id: "T1", status: "done" }), NOW)).toBe(false);
+  expect(putBy(task({ id: "T1", status: "wip", updatedAt: 0 }), NOW)).toBe(false);
+});

@@ -1080,26 +1080,35 @@ dialog section {
 }
 
 /* What waits for the person, above the graph. */
-.board-asks {
+/* The tasks that need someone, a row each, above the graph. */
+.board-needs {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  max-height: 30%;
+  gap: 1px;
+  max-height: 34%;
   overflow-y: auto;
   padding: 6px 12px;
   font-size: 12px;
-  background: rgba(199, 146, 234, 0.12);
+  background: #222222;
   border-bottom: 1px solid var(--border);
 }
 
-.board-asks-title {
-  color: #c792ea;
+.board-needs-title {
+  margin-top: 2px;
+  font-size: 11px;
   font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
-.board-ask,
-.board-ask:hover:not(:disabled) {
+.board-needs-title.need-you {
+  color: #c792ea;
+}
+
+.board-need,
+.board-need:hover:not(:disabled) {
   display: flex;
   gap: 8px;
   align-items: baseline;
@@ -1111,18 +1120,54 @@ dialog section {
   border-radius: 4px;
 }
 
-.board-ask:hover:not(:disabled) {
-  border-color: #c792ea;
+.board-need:hover:not(:disabled) {
+  border-color: #777777;
 }
 
-.board-ask .task-id {
+.board-need .task-id {
   flex: none;
+  min-width: 34px;
   font-weight: 600;
+  opacity: 0.8;
 }
 
-.board-ask-text {
+.board-need .need-label,
+.board-detail .need-label {
+  padding: 0 6px;
+  color: #141414;
+  border-radius: 8px;
+}
+
+.need-label.need-you,
+.board-need.need-you .need-label {
+  background: #c792ea;
+}
+
+.need-label.need-red,
+.board-need.need-red .need-label {
+  background: #f47067;
+}
+
+.need-label.need-amber,
+.board-need.need-amber .need-label {
+  background: #f0b34a;
+}
+
+.board-need-text {
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.board-need.need-you .board-need-text {
+  white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.board-detail-asks-lead {
+  color: #f0b34a;
+  font-weight: 600;
 }
 
 .board-detail-ask {
@@ -1290,7 +1335,27 @@ dialog section {
   filter: brightness(1.06);
 }
 
+/* Quiet cards: a task that needs no one is dark, tinted by the status the board was given for it.
+   Bright is kept for the tasks that need someone (below), so those are what the eye finds. */
 .task.status-todo {
+  color: var(--text);
+  background: #262626;
+  border-color: #555555;
+}
+
+.task.status-wip {
+  color: #d5e4f8;
+  background: #1d2b40;
+  border-color: #4f7fc0;
+}
+
+.task.status-done {
+  color: #a9d6b1;
+  background: #1c2620;
+  border-color: #3a6646;
+}
+
+.task.status-blocked {
   color: var(--text);
   background: #262626;
   border-color: #555555;
@@ -1300,68 +1365,56 @@ dialog section {
   background: #2e2e2e;
 }
 
-.task.status-wip,
 .task.status-wip:hover:not(:disabled) {
-  background: #9dbcec;
-  border-color: #9dbcec;
+  background: #22334c;
 }
 
-.task.status-done,
 .task.status-done:hover:not(:disabled) {
-  background: #9fd3a8;
-  border-color: #9fd3a8;
+  background: #212d26;
 }
 
-.task.status-blocked,
-.task.status-blocked:hover:not(:disabled) {
-  background: #eba0a2;
-  border-color: #eba0a2;
+/* A task that needs someone: filled, in the colour of whom it waits for, and it says why. */
+.task.need,
+.task.need:hover:not(:disabled) {
+  color: #141414;
 }
 
-/* A task that asks the person something: its own colour, as it is the person it waits for, not an agent. */
-.task.asks {
-  box-shadow:
-    0 0 0 2px #1c1c1c,
-    0 0 0 4px #c792ea;
+.task.need-you,
+.task.need-you:hover:not(:disabled) {
+  background: #c792ea;
+  border-color: #c792ea;
 }
 
-.task.selected.asks {
-  box-shadow:
-    0 0 0 2px #1c1c1c,
-    0 0 0 4px #c792ea,
-    0 0 0 6px #ffffff;
+.task.need-red,
+.task.need-red:hover:not(:disabled) {
+  background: #f47067;
+  border-color: #f47067;
 }
 
-.task.alarm {
-  box-shadow:
-    0 0 0 2px #1c1c1c,
-    0 0 0 4px var(--alert);
+.task.need-amber,
+.task.need-amber:hover:not(:disabled) {
+  background: #f0b34a;
+  border-color: #f0b34a;
 }
 
-.task.asking {
-  box-shadow:
-    0 0 0 2px #1c1c1c,
-    0 0 0 4px #f5a623;
+.need-label {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 700;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.board-window.compact .need-label {
+  max-width: 55%;
+  font-size: 11px;
 }
 
 .task.selected {
   box-shadow:
     0 0 0 2px #1c1c1c,
     0 0 0 4px #ffffff;
-}
-
-.task.selected.alarm {
-  box-shadow:
-    0 0 0 2px #1c1c1c,
-    0 0 0 4px var(--alert),
-    0 0 0 6px #ffffff;
-}
-
-.task.selected.asking {
-  box-shadow:
-    0 0 0 2px #1c1c1c,
-    0 0 0 4px #f5a623,
-    0 0 0 6px #ffffff;
 }
 
 .task:focus-visible {

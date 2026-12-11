@@ -152,6 +152,13 @@ export function stampTasks(board: Board, previous: Board | undefined, now: numbe
       if (by) task.updatedBy = by;
       else delete task.updatedBy;
     }
+    // Who put its question: kept while the question stands as it is.
+    if (!task.ask) delete task.askBy;
+    else if (old?.ask === task.ask) {
+      if (old.askBy !== undefined) task.askBy = old.askBy;
+      else delete task.askBy;
+    } else if (by) task.askBy = by;
+    else delete task.askBy;
   }
 }
 

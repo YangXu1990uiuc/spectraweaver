@@ -18,7 +18,7 @@ import type { SessionInfo } from "./common/protocol.ts";
 import { VERSION } from "./common/version.ts";
 import { BOARD_HELP, cmdBoard } from "./board-cli.ts";
 import { cmdGuide } from "./guide.ts";
-import { cmdBanner, cmdClose, cmdList, cmdNew, cmdRead, cmdSend, cmdShowHide, cmdWait, cmdWhoami, noteOtherTab } from "./control.ts";
+import { cmdAlarm, cmdBanner, cmdClose, cmdList, cmdNew, cmdRead, cmdSend, cmdShowHide, cmdWait, cmdWhoami, noteOtherTab } from "./control.ts";
 
 const PORT_SEARCH = 100;
 const DEFAULT_HOST = "127.0.0.1";
@@ -606,6 +606,9 @@ try {
       break;
     case "board":
       await cmdBoard(args);
+      break;
+    case "alarm":
+      await cmdAlarm(args);
       break;
     case "whoami":
       await cmdWhoami(args);

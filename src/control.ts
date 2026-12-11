@@ -15,6 +15,7 @@ import { daemonCall, daemonHello, serverCall } from "./client.ts";
 import { type Paths, resolvePaths } from "./common/paths.ts";
 import {
   type AgentStatus,
+  type Alarm,
   type Board,
   type BoardTask,
   NEW_TERMINAL_SIZE,
@@ -23,7 +24,7 @@ import {
   type SessionView,
   type TabView,
 } from "./common/protocol.ts";
-import { boardName, stalledTasks, tasksOf } from "./common/board-terminals.ts";
+import { boardName, questions, stalledTasks, tasksOf } from "./common/board-terminals.ts";
 import { sameTask } from "./server/board.ts";
 
 interface Listing {
@@ -47,9 +48,15 @@ const KEYS: Record<string, string> = {
   left: "\x1b[D",
   backspace: "\x7f",
   space: " ",
-  "ctrl-c": "\x03",
-  "ctrl-d": "\x04",
 };
+
+/** The bytes of a key by name: one of KEYS, ctrl- and a letter ("ctrl-u" clears an input line), or a single character. */
+function keyBytes(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  const control = /^ctrl-([a-z])$/.exec(lower);
+  if (control) return String.fromCharCode(control[1]!.charCodeAt(0) - 96);
+  return KEYS[lower] ?? (name.length === 1 ? name : undefined);
+}
 
 /**
  * `ls`: the terminals of one tab, or of all. Run in a SpectraWeaver terminal it lists that
@@ -151,12 +158,18 @@ function printSessions(sessions: readonly SessionView[], tabs: ReadonlyMap<strin
  * tasks until the person has said. Empty when there are none.
  */
 export function askLines(board: Board | undefined, tabName?: string): string[] {
-  const asking = (board?.tasks ?? []).filter((task) => task.ask);
-  if (asking.length === 0) return [];
+  const { person, lead } = questions(board);
+  const where = tabName ? ` (${tabName})` : "";
   return [
-    "",
-    `Waiting for the person to decide${tabName ? ` (${tabName})` : ""}:`,
-    ...asking.map((task) => `  ${task.id} ${task.title}: ${task.ask}`),
+    ...(person.length > 0 ? ["", `Waiting for the person to decide${where}:`, ...person.map((task) => `  ${task.id} ${task.title}: ${task.ask}`)] : []),
+    // A worker's question: its lead answers it, or passes it on to the person by asking it again itself.
+    ...(lead.length > 0
+      ? [
+          "",
+          `Workers ask the lead${where} (answer, then close the question: board update ID --ask ""):`,
+          ...lead.map((task) => `  ${task.id} ${task.title} (terminal ${task.askBy}): ${task.ask}`),
+        ]
+      : []),
   ];
 }
 
@@ -343,7 +356,9 @@ export function stoppedWorking(
     busy.delete(id);
     const tasks = stalledTasks(board, id).map((task) => task.id).join(", ");
     const state = !session ? "it closed" : session.agent ? agentText(session.agent, now) : stateOf(session);
-    lines.push(`${tasks} in progress, but its terminal ${id} is no longer working: ${state}`);
+    // An agent that stopped may have ended on a question: its last reply says.
+    const look = session?.agent ? ` (what it last said: spectraweaver read ${id} --reply)` : "";
+    lines.push(`${tasks} in progress, but its terminal ${id} is no longer working: ${state}${look}`);
   }
   return lines;
 }
@@ -376,7 +391,8 @@ function taskChanges(
     if (sameTask(old, task)) continue;
     const status = old.status === task.status ? task.status : `${old.status} → ${task.status}`;
     const note = task.note !== old.note ? (task.note ? ` · note: ${task.note}` : " · note removed") : "";
-    const ask = task.ask !== old.ask ? (task.ask ? ` · asks the person: ${task.ask}` : " · its question to the person is closed") : "";
+    const whom = (asked: BoardTask) => (asked.askBy !== undefined && asked.askBy !== lead ? "the lead" : "the person");
+    const ask = task.ask !== old.ask ? (task.ask ? ` · asks ${whom(task)}: ${task.ask}` : ` · its question to ${whom(old)} is closed`) : "";
     const others = (["title", "after", "session", "link"] as const).filter((field) => JSON.stringify(old[field]) !== JSON.stringify(task[field]));
     lines.push(`${task.id} ${status}${by(task)}${note}${ask}${others.length > 0 ? ` · changed: ${others.join(", ")}` : ""}`);
   }
@@ -449,6 +465,7 @@ export async function cmdWhoami(args: string[]): Promise<void> {
     `this tab has ${inTab} terminal${inTab === 1 ? "" : "s"}` +
       (elsewhere > 0 ? `; ${others === 1 ? "another tab has" : `${others} other tabs have`} ${elsewhere} more` : ""),
   );
+  if (session.alarm) console.log(`alarm: every ${elapsed(session.alarm.everyMs)} idle: ${session.alarm.text}`);
   if (!board) {
     console.log("this tab has no board");
     return;
@@ -464,25 +481,65 @@ export async function cmdWhoami(args: string[]): Promise<void> {
   else if (board.lead) console.log(`its lead was terminal ${board.lead}, which is closed`);
 }
 
+/**
+ * `alarm`: a reminder typed into a terminal whenever its agent has sat idle for a set time, for a
+ * coordinator that forgets to have itself woken. `--every 30m [TEXT]` sets it, `off` ends it, and
+ * alone it shows it; this terminal's, or with --for another's.
+ */
+export async function cmdAlarm(args: string[]): Promise<void> {
+  const flags = parseFlags(args, ["every", "for"], { freeText: true });
+  const id = flag(flags, "for")?.trim() || process.env.SPECTRAWEAVER_SESSION_ID;
+  if (!id) fail("say which terminal: --for ID (in a SpectraWeaver terminal, its own is the default)");
+  const paths = resolvePaths();
+  const path = `/api/v1/sessions/${encodeURIComponent(id)}`;
+  const every = flag(flags, "every");
+  const shown = (alarm: Alarm | undefined) =>
+    alarm
+      ? `alarm of terminal ${id}: every ${elapsed(alarm.everyMs)} its agent sits idle, this is typed into it: ${alarm.text}` +
+        (alarm.firedAt !== undefined ? `\nit last came ${elapsed(Date.now() - alarm.firedAt)} ago` : "")
+      : `terminal ${id} has no alarm (\`spectraweaver alarm --every 30m\` sets one)`;
+  const needs = "alarms are kept by the server; start it with `spectraweaver up`";
+  if (every !== undefined) {
+    const text = flags.rest.join(" ");
+    const updated = await serverCall<{ session: SessionView }>(paths, "POST", path, { alarm: { every: duration(every, "--every"), text } });
+    if (!updated) fail(needs);
+    if (!("alarm" in updated.session) || !updated.session.alarm) fail("the alarm was not set: the server running is older than this command. Restart it: spectraweaver down && spectraweaver up");
+    console.log(shown(updated.session.alarm));
+    if (!updated.session.agent) console.error("note: no coding agent runs in that terminal now: the alarm comes only while one sits idle in it");
+    return;
+  }
+  if (flags.rest.length === 1 && flags.rest[0] === "off") {
+    if (!(await serverCall<{ session: SessionView }>(paths, "POST", path, { alarm: null }))) fail(needs);
+    console.log(`terminal ${id} has no alarm now`);
+    return;
+  }
+  if (flags.rest.length > 0) fail("usage: spectraweaver alarm [--every 30m [TEXT...] | off] [--for ID]");
+  const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions");
+  if (!listed) fail(needs);
+  const session = listed.sessions.find((candidate) => candidate.id === id);
+  if (!session) fail(`no such terminal: ${id} (\`spectraweaver ls\` lists them)`);
+  console.log(shown(session.alarm));
+}
+
 const STATUS_WORDS: Record<BoardTask["status"], string> = { todo: "to do", wip: "in progress", done: "done", blocked: "blocked" };
 
 /**
  * Says, on standard error, when the terminal a command names is in another tab than the one the
  * command runs in: an agent that takes another tab's terminal for one of its own hears so.
  */
-export async function noteOtherTab(paths: Paths, id: string): Promise<void> {
+export async function noteOtherTab(paths: Paths, id: string): Promise<SessionView | undefined> {
   const own = process.env.SPECTRAWEAVER_SESSION_ID;
-  if (!own || own === id) return;
   const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions").catch(() => undefined);
-  const mine = listed?.sessions.find((session) => session.id === own)?.tab;
-  const theirs = listed?.sessions.find((session) => session.id === id)?.tab;
-  if (!listed || !mine || !theirs || mine === theirs) return;
+  const target = listed?.sessions.find((session) => session.id === id);
+  const mine = own ? listed?.sessions.find((session) => session.id === own)?.tab : undefined;
+  if (!listed || !target || !mine || own === id || mine === target.tab) return target;
   const name = (tab: string) => JSON.stringify(listed.tabs.find((candidate) => candidate.id === tab)?.name ?? tab);
-  console.error(`note: ${id} is in tab ${name(theirs)}, not in this terminal's tab ${name(mine)}`);
+  console.error(`note: ${id} is in tab ${name(target.tab)}, not in this terminal's tab ${name(mine)}`);
+  return target;
 }
 
 export async function cmdNew(args: string[]): Promise<void> {
-  const flags = parseFlags(args, ["size", "cwd", "tab", "banner", "show"], { freeText: true });
+  const flags = parseFlags(args, ["size", "cwd", "tab", "banner", "show", "task"], { freeText: true });
   const match = /^(\d+)x(\d+)$/i.exec(flag(flags, "size") ?? `${NEW_TERMINAL_SIZE.cols}x${NEW_TERMINAL_SIZE.rows}`);
   if (!match) fail("--size must look like 120x36");
   const paths = resolvePaths();
@@ -499,9 +556,28 @@ export async function cmdNew(args: string[]): Promise<void> {
     cols: Number(match[1]),
     rows: Number(match[2]),
   };
+  // --task ID: the terminal is for that task of the tab's board, which then names it. Looked up
+  // before the terminal is made, so a wrong id leaves none behind.
+  const taskId = flag(flags, "task")?.trim();
+  let taskPath: string | undefined;
+  let taskStatus: string | undefined;
+  if (taskId !== undefined) {
+    if (!request.tab) fail("--task names a task of a tab's board: say which tab with --tab NAME (in a SpectraWeaver terminal, its own tab is the default)");
+    const found = await serverCall<{ tab: TabView }>(paths, "GET", `/api/v1/board?tab=${encodeURIComponent(request.tab)}`);
+    if (!found) fail("--task needs the server; start it with `spectraweaver up`");
+    const task = found.tab.board?.tasks.find((candidate) => candidate.id === taskId);
+    if (!task) fail(`there is no task "${taskId}" on the board of “${found.tab.name}” (\`spectraweaver board show\` lists them)`);
+    taskPath = `/api/v1/board/task?tab=${encodeURIComponent(found.tab.id)}&id=${encodeURIComponent(taskId)}`;
+    taskStatus = task.status;
+  }
   const created = await serverCall<{ session: SessionView }>(paths, "POST", "/api/v1/sessions", request);
   if (created) {
     console.log(created.session.id);
+    if (taskPath) {
+      // Work on it has begun: a task still to do is in progress now.
+      const patch = { session: created.session.id, ...(taskStatus === "todo" ? { status: "wip" } : {}) };
+      await serverCall(paths, "PATCH", taskPath, { patch, by: process.env.SPECTRAWEAVER_SESSION_ID || undefined });
+    }
     // Where it went, when nothing said: not run in a terminal, it has no tab of its own to land in.
     if (request.tab === undefined) {
       const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions").catch(() => undefined);
@@ -552,14 +628,20 @@ export async function cmdSend(args: string[]): Promise<void> {
     fail("usage: spectraweaver send ID TEXT... [--no-enter]   or   spectraweaver send ID --key NAME...");
   }
   const presses = keys.map((name) => {
-    const key = KEYS[name.toLowerCase()] ?? (name.length === 1 ? name : undefined);
-    if (key === undefined) fail(`unknown key: ${name} (known: ${Object.keys(KEYS).join(", ")}, or a single character)`);
+    const key = keyBytes(name);
+    if (key === undefined) fail(`unknown key: ${name} (known: ${Object.keys(KEYS).join(", ")}, ctrl- and a letter such as ctrl-c or ctrl-u, or a single character)`);
     return key;
   });
   let text = words.length === 1 && words[0] === "-" ? (await Bun.stdin.text()).replace(/\r?\n$/, "") : words.join(" ");
   const paths = resolvePaths();
   await existing(paths, id);
-  await noteOtherTab(paths, id);
+  const target = await noteOtherTab(paths, id);
+  // What the text meets, as far as its agent's state says: it is typed in either way.
+  if (text && target?.agent?.activity === "working") {
+    console.error(`note: ${id}'s agent is in the middle of a turn: the text waits in its input until it takes it, and keys sent meanwhile are typed into that text`);
+  } else if (text && target?.agent?.activity === "waiting") {
+    console.error(`note: ${id}'s agent has a dialog open (${target.agent.reason ?? "it waits for an answer"}): the text went into that dialog, not to the agent as a message`);
+  }
   // Input is not answered; the list request after it is, once the input is in the terminal.
   const input = (data: string) => daemonCall<SessionInfo[]>(paths, { op: "list" }, [{ op: "input", session: id, data }]);
   if (text) {

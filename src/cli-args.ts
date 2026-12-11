@@ -7,7 +7,7 @@
 import { VERSION } from "./common/version.ts";
 
 export const FIRST_PORT = 7777;
-const BOOLEAN_FLAGS = new Set(["all", "clear", "rotate", "reset", "allow-remote", "json", "no-enter", "show", "changed", "reply", "board", "force"]);
+const BOOLEAN_FLAGS = new Set(["all", "clear", "rotate", "reset", "allow-remote", "json", "no-enter", "show", "changed", "reply", "board", "force", "close-terminal"]);
 
 export const USAGE = `spectraweaver ${VERSION}: persistent terminals in the browser
 
@@ -44,12 +44,14 @@ says so when the ID it is given is another tab's:
                         coding agent is doing (working, idle, waiting for an answer, or stopped
                         and why), its model and its name; --json adds what a waiting agent's
                         dialog asks, and when a usage limit lifts
-  spectraweaver new [--tab NAME] [--banner TEXT] [--size 160x48] [--cwd DIR] [--show] [-- COMMAND...]
+  spectraweaver new [--tab NAME] [--task ID] [--banner TEXT] [--size 160x48] [--cwd DIR] [--show]
+                    [-- COMMAND...]
                         create a terminal (160x48 unless --size) and print its id; COMMAND is
                         typed into its shell. It lands in the tab of the terminal the command
                         runs in, or the first tab; a tab name that no tab has yet makes a new
-                        tab. In a tab with a board it starts put away (its task brings it
-                        out), unless --show
+                        tab. --task: it is for that task of the tab's board, which then names
+                        it (and is in progress, if it was to do). In a tab with a board it
+                        starts put away (its task brings it out), unless --show
   spectraweaver read ID [--lines N | --reply]
                         print a terminal's screen as text; --lines N prints its last N lines,
                         scrollback included; --reply prints only its agent's latest reply
@@ -57,10 +59,13 @@ says so when the ID it is given is another tab's:
                         type TEXT into a terminal and press Enter; TEXT "-" reads standard input,
                         and text of several lines goes in as one paste (-- before text that
                         starts with --). It lands in the terminal's input box, in the middle of
-                        anything a person is typing there: pass results through files instead
+                        anything a person is typing there: pass results through files instead.
+                        It says when the agent there is at work (the text waits in its input)
+                        or has a dialog open (the text went into the dialog)
   spectraweaver send ID --key NAME [--key NAME]...
                         press keys: enter, esc, tab, shift-tab, up, down, left, right, backspace,
-                        ctrl-c, ctrl-d, or a single character
+                        ctrl- and a letter (ctrl-c; ctrl-u clears an input line), or a single
+                        character
   spectraweaver wait [ID...] [--board [--tab NAME]] [--until STATES] [--all] [--changed]
                      [--timeout 30m]
                         wait until one of the terminals stops working (--all: all of them) and
@@ -73,6 +78,12 @@ says so when the ID it is given is another tab's:
                         --timeout (30m by default; none waits for ever) it returns anyway,
                         with status 124 and how long each has been doing what it does: time
                         to look in
+  spectraweaver alarm [--every 30m [TEXT...] | off] [--for ID]
+                        a reminder typed into a terminal (this one, or --for another) each
+                        time its agent has sat idle that long, for ever: for a coordinator
+                        that forgets to have itself woken. Without TEXT, a reminder to
+                        patrol; alone, shows the alarm; off ends it. Not typed while the
+                        agent works or has a dialog open
   spectraweaver banner ID TEXT
                         set a terminal's banner (a terminal a board's task names shows its task
                         instead, until no task names it)
@@ -88,8 +99,10 @@ Task boards (for an agent coordinating others; \`spectraweaver board --help\` ex
                         state of the terminal working on each; a file older than the board
                         that would undo a change made since is refused, unless --force
   spectraweaver board update ID [--status S] [--note TEXT] [--ask QUESTION] [--tab NAME] ...
-                        change one task, or add it; --ask: a question for the person
-  spectraweaver board rm ID | status | show [--since 30m] | clear [--tab NAME]
+                        change one task, or add it; --ask: a question, a worker's for its
+                        lead, the lead's for the person; --status done --close-terminal
+                        closes its terminal too
+  spectraweaver board rm ID [--close-terminal] | status | show [--since 30m] | clear [--tab NAME]
                         remove a task; everything at a glance as text; the board as JSON
   spectraweaver guide [lead | worker]
                         how to run a board well, for the coordinating agent and its workers

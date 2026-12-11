@@ -18,8 +18,10 @@ import {
   type TabView,
 } from "../common/protocol.ts";
 import { boardName } from "../common/board-terminals.ts";
+import { everyText } from "../common/every.ts";
 import { agentLive } from "./board-live.ts";
-import { BoardWindow, boardAlarms, DEFAULT_BOARD_FRAME } from "./board-view.ts";
+import { boardAlarms } from "./board-attention.ts";
+import { BoardWindow, DEFAULT_BOARD_FRAME } from "./board-view.ts";
 import { adoptFormerSettings, el, type Grid, loadSetting, parseGrid, randomId, saveSetting } from "./dom.ts";
 import { detectPlatform } from "./keymap.ts";
 import { createSettingsDialog, ensureLogin } from "./login.ts";
@@ -370,7 +372,7 @@ function openBoard(tabId: string): void {
 /** A task was double-clicked on the board. */
 function openTask(task: BoardTask): void {
   if (!task.session) {
-    toast(`No terminal works on ${task.id}.`);
+    toast(`The board names no terminal for ${task.id}. Right-click the task to say which one works on it.`);
     return;
   }
   showTerminal(task.session);
@@ -433,6 +435,10 @@ function terminalMenu(sessionId: string, open: boolean): MenuEntry[] {
   if (session.title) entries.push({ label: `Copy title: ${brief(session.title)}`, action: () => copyText(session.title) });
   const all = [sessionId, name, session.title, tab ? `tab ${tab.name}` : ""].filter(Boolean).join(" · ");
   entries.push({ label: "Copy all of it, with its tab", action: () => copyText(all) });
+  if (session.alarm) {
+    entries.push("-");
+    entries.push({ label: `Turn its alarm off (every ${everyText(session.alarm.everyMs)} idle)`, action: () => send({ t: "alarm-off", session: sessionId }) });
+  }
   entries.push("-");
   entries.push({ label: session.exited ? "Remove terminal" : "Terminate…", danger: true, action: () => terminate(sessionId) });
   return entries;
@@ -675,6 +681,8 @@ class Tile {
   private readonly subtitle: HTMLSpanElement;
   private readonly size: HTMLButtonElement;
   private readonly exitBadge: HTMLSpanElement;
+  /** Shown while the terminal has an alarm: something types into it by itself, and its person should see so. */
+  private readonly alarmChip: HTMLSpanElement;
   private readonly agentBadge: HTMLSpanElement;
   private readonly focusButton: HTMLButtonElement;
   private readonly closeButton: HTMLButtonElement;
@@ -696,6 +704,7 @@ class Tile {
     this.subtitle = el("span", { class: "subtitle" });
     this.size = el("button", { class: "meta size-btn", type: "button" });
     this.exitBadge = el("span", { class: "badge exited", hidden: "" });
+    this.alarmChip = el("span", { class: "meta alarm-chip", hidden: "" });
     this.agentBadge = el("span", { class: "badge agent", hidden: "" });
     this.focusButton = el("button", { class: "icon-btn", title: "Focus this terminal" }, ["⤢"]);
     const windowButton = el("button", { class: "icon-btn", title: "Open in a new window" }, ["↗"]);
@@ -710,6 +719,7 @@ class Tile {
       this.subtitle,
       this.agentBadge,
       this.exitBadge,
+      this.alarmChip,
       this.size,
       this.focusButton,
       windowButton,
@@ -886,6 +896,12 @@ class Tile {
           : "Columns × rows. Resizing needs a restarted daemon: spectraweaver down --all (every session ends), then spectraweaver up."
     }\n${session.cwd}`;
     this.view?.setResizable(resizable);
+    this.alarmChip.hidden = !session.alarm;
+    if (session.alarm) {
+      const every = everyText(session.alarm.everyMs);
+      if (this.alarmChip.textContent !== `⏰ ${every}`) this.alarmChip.textContent = `⏰ ${every}`;
+      this.alarmChip.title = `An alarm: every ${every} its agent sits idle, this is typed into the terminal:\n${session.alarm.text}\nSet with \`spectraweaver alarm\`; right-click the header to turn it off.`;
+    }
     const exited = session.exited;
     this.exitBadge.hidden = !exited;
     if (exited) this.exitBadge.textContent = exited.signal ? `exited (${exited.signal})` : `exited ${exited.code ?? ""}`;
@@ -986,6 +1002,7 @@ function render(): void {
         openTerminal: openTask,
         showTerminal,
         terminalMenu: (sessionId) => terminalMenu(sessionId, true),
+        setTaskTerminal: (task, session) => send({ t: "task-session", tab: tabId, task, session }),
         close: () => send({ t: "board-window", tab: tabId, open: false }),
         setDirection: (direction) => send({ t: "board-window", tab: tabId, direction }),
         commit: (frame) => send({ t: "board-window", tab: tabId, frame }),

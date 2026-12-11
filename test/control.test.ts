@@ -57,6 +57,8 @@ beforeAll(async () => {
     revivalEveryMs: 200,
     statusEveryMs: 100,
     statusQuietMs: 300,
+    alarmEveryMs: 100,
+    alarmMinMs: 1000,
     agentDirs: { claude: claudeDir, codex: codexDir },
   });
   // What `spectraweaver server` writes, so the commands find this one.
@@ -154,9 +156,10 @@ test("terminals opened from the command line land in their tab, and their agents
 
   await cli("send", id, "/busy");
   await eventually(() => agentOf(id), (agent) => expectAgent(agent, { activity: "working" }), "claude working");
-  await cli("send", id, "/wait");
+  // Text sent to an agent at work, or with a dialog open, is typed in all the same: send says what it met.
+  expect((await run(["send", id, "/wait"])).err).toBe(`note: ${id}'s agent is in the middle of a turn: the text waits in its input until it takes it, and keys sent meanwhile are typed into that text\n`);
   await eventually(() => agentOf(id), (agent) => expectAgent(agent, { activity: "waiting", reason: "needs you" }), "claude waiting");
-  await cli("send", id, "/error", "overloaded");
+  expect((await run(["send", id, "/error", "overloaded"])).err).toBe(`note: ${id}'s agent has a dialog open (needs you): the text went into that dialog, not to the agent as a message\n`);
   const stopped = await eventually(() => agentOf(id), (agent) => agent?.activity === "stopped", "claude stopped");
   expect(stopped).toEqual({
     name: "claude",
@@ -171,6 +174,23 @@ test("terminals opened from the command line land in their tab, and their agents
   expect(await cli("ls")).toMatch(/Tab "Workers": 1 terminal\n\S+\s+claude\/fake-1 idle/);
   // Its latest reply alone: both parts of the message, without the rest of the screen.
   expect(await cli("read", id, "--reply")).toBe("done\n\n(you said: carry on)\n");
+  expect((await run(["send", id, "--no-enter", ""])).err).toBe("");
+
+  // An alarm: typed into the terminal each time its agent has sat idle for its time, marked as the alarm's.
+  const set = await run(["alarm", "--for", id, "--every", "1s", "look", "around"]);
+  expect(set.out).toBe(`alarm of terminal ${id}: every 1s its agent sits idle, this is typed into it: look around\n`);
+  await eventually(
+    () => cli("read", id, "--reply"),
+    (reply) => reply.includes("(you said: (alarm set on this terminal: every 0m idle) look around)"),
+    "the alarm typed into the terminal",
+  );
+  expect((await session(id))?.alarm).toMatchObject({ everyMs: 1000, text: "look around", firedAt: expect.any(Number) });
+  expect((await run(["alarm", "--for", id])).out).toContain("it last came");
+  expect(await cli("alarm", "off", "--for", id)).toBe(`terminal ${id} has no alarm now\n`);
+  expect((await session(id))?.alarm).toBeUndefined();
+  // Without a text it is the reminder to patrol; too often is refused; a plain shell is told it will not come.
+  expect((await run(["alarm", "--for", id, "--every", "0.5s"])).err).toContain("an alarm comes every 1 minute to 24 hours of sitting idle");
+  expect((await run(["alarm"])).err).toContain("say which terminal: --for ID");
 
   // A shell left running in the background: still working, so a wait does not return.
   await cli("send", id, "/background");
@@ -320,6 +340,8 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   const beforeUpdates = new Date().toISOString();
   const updated = await run(["board", "update", "T3", "--status", "wip", "--note", "API merged, starting the page"], undefined, asWorker);
   expect(updated.out.trim()).toBe("T3 wip; board of “Project”: 4 tasks: 1 done, 3 wip");
+  // T3 named no terminal: the worker that marks it works on it, and is told it is named now.
+  expect(updated.err).toBe(`warning: task "T3" named no terminal: it names this one now (${worker}), which marked it; --session ID says another\n`);
   const taskOf = async (id: string) => (await listing()).tabs.find((candidate) => candidate.id === tab.id)?.board?.tasks.find((task) => task.id === id);
   expect(await taskOf("T3")).toEqual({
     id: "T3",
@@ -327,9 +349,13 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
     status: "wip",
     after: ["T2"],
     note: "API merged, starting the page",
+    session: worker,
     updatedAt: expect.any(Number),
     updatedBy: worker,
   });
+  // The lead says otherwise, and a later note from the worker claims nothing: only marking a task does.
+  await run(["board", "update", "T3", "--session", ""], undefined, asLead);
+  expect((await taskOf("T3"))?.session).toBeUndefined();
   // The lead stays the lead, whoever changed a task.
   expect((await listing()).tabs.find((candidate) => candidate.id === tab.id)?.board?.lead).toBe(lead);
   await run(["board", "update", "T3", "--note", ""], undefined, asWorker);
@@ -452,10 +478,64 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   expect((await run(["board", "rm", "T7"], undefined, asLead)).out.trim()).toMatch(/^T7 removed; board of “Project”: 6 tasks/);
   expect((await run(["board", "rm", "T7"], undefined, asLead)).err).toContain('there is no task "T7" on the board');
 
+  // A worker's question is for its lead: on the board, listed apart from what waits for the person,
+  // and the lead's own question is the person's.
+  await run(["board", "update", "T3", "--ask", "Old page: delete or redirect?"], undefined, asWorker);
+  expect(await taskOf("T3")).toMatchObject({ ask: "Old page: delete or redirect?", askBy: worker });
+  await run(["board", "update", "T5", "--ask", "Ship before the freeze?"], undefined, asLead);
+  expect((await taskOf("T5"))?.askBy).toBe(lead);
+  const both = (await run(["ls"], undefined, asLead)).out;
+  expect(both).toContain("Waiting for the person to decide:\n  T5 Docs: Ship before the freeze?");
+  expect(both).toContain(`Workers ask the lead (answer, then close the question: board update ID --ask ""):\n  T3 Login page (terminal ${worker}): Old page: delete or redirect?`);
+  const asked = (await run(["board", "status"], undefined, asLead)).out;
+  expect(asked).toContain(`asks the lead (terminal ${worker}): Old page: delete or redirect?`);
+  expect(asked).toContain("asks the person: Ship before the freeze?");
+  // A change of something else leaves who asked as it was; the lead asking it again makes it the person's.
+  await run(["board", "update", "T3", "--note", "waiting"], undefined, asLead);
+  expect((await taskOf("T3"))?.askBy).toBe(worker);
+  await run(["board", "update", "T3", "--ask", "Old page: delete, or redirect for a release?"], undefined, asLead);
+  expect((await taskOf("T3"))?.askBy).toBe(lead);
+  for (const id of ["T3", "T5"]) await run(["board", "update", id, "--ask", ""], undefined, asLead);
+  expect((await taskOf("T3"))?.askBy).toBeUndefined();
+
+  // What the overview points out besides: a task in progress that names no terminal, and a
+  // terminal still open whose tasks are all done.
+  await run(["board", "update", "T3", "--session", ""], undefined, asLead);
+  await run(["board", "update", "T2", "--status", "done"], undefined, asLead);
+  const pointed = (await run(["board", "status"], undefined, asLead)).out;
+  expect(pointed).toContain("In progress, but naming no terminal (if one works on it: board update ID --session TERMINAL):\n  T3 Login page");
+  expect(pointed).toContain(`Their tasks are done, their terminal is still open (if it is no longer needed: spectraweaver close ID):\n  terminal ${worker}: shell  ✓ T2`);
+
+  // A terminal made for a task: the task names it, and is in progress if it was to do.
+  await run(["board", "update", "T8", "--status", "todo", "--title", "Cleanup"], undefined, asLead);
+  const forTask = (await run(["new", "--task", "T8", "--cwd", project], undefined, asLead)).out.trim();
+  expect(await taskOf("T8")).toMatchObject({ status: "wip", session: forTask });
+  const noTask = await run(["new", "--task", "T99", "--cwd", project], undefined, asLead);
+  expect([noTask.code, noTask.out]).toEqual([1, ""]);
+  expect(noTask.err).toContain('there is no task "T99" on the board of “Project”');
+  // Done, and its terminal closed with it; not a terminal another task not done still names, nor the lead's.
+  const closing = await run(["board", "update", "T8", "--status", "done", "--close-terminal"], undefined, asLead);
+  expect(closing.out).toContain(`terminal ${forTask} closed`);
+  await eventually(() => session(forTask), (found) => found === undefined, "the task's terminal closed");
+  const spare = (await run(["new", "--cwd", project], undefined, asLead)).out.trim();
+  await run(["board", "update", "T8", "--status", "wip", "--session", spare], undefined, asLead);
+  await run(["board", "update", "T9", "--status", "wip", "--session", spare, "--title", "More"], undefined, asLead);
+  const shared = await run(["board", "rm", "T8", "--close-terminal"], undefined, asLead);
+  expect(shared.err).toBe(`note: terminal ${spare} was not closed: T9 names it too and is not done\n`);
+  expect((await session(spare))?.id).toBe(spare);
+  expect((await run(["board", "update", "T9", "--status", "wip", "--close-terminal"], undefined, asLead)).err).toContain("--close-terminal goes with --status done");
+  const lastOne = await run(["board", "rm", "T9", "--close-terminal"], undefined, asLead);
+  expect(lastOne.out).toContain(`terminal ${spare} closed`);
+  await eventually(() => session(spare), (found) => found === undefined, "the removed task's terminal closed");
+
+  // Keys by name: ctrl- and a letter, so an input line can be cleared (ctrl-u).
+  expect((await run(["send", worker, "--key", "ctrl-u"], undefined, asLead)).code).toBe(0);
+  expect((await run(["send", worker, "--key", "ctrl-1"], undefined, asLead)).err).toContain("ctrl- and a letter such as ctrl-c or ctrl-u");
+
   // The guides, for the coordinating agent and for its workers.
   expect((await run(["guide"])).out).toContain("spectraweaver guide lead");
   expect((await run(["guide", "lead"])).out).toContain("Something must wake you.");
-  expect((await run(["guide", "worker"])).out).toContain("mark your own task, then stop");
+  expect((await run(["guide", "worker"])).out).toContain("Nobody reads your terminal.");
   expect((await run(["guide", "boss"])).err).toContain("there is a guide for lead and for worker");
 
   // Mistakes are refused with what to write instead, and the board stays as it was.
@@ -482,7 +562,7 @@ test("a wait on the board is told once a task's terminal stops working, not whil
   const board: Board = { tasks: [{ id: "T1", title: "Train", status: "wip", session: "w1" }], updatedAt: 0 };
   const doing = (activity: AgentActivity) => new Map([["w1", { id: "w1", agent: { name: "claude", activity } } as SessionView]]);
   const busy = new Map<string, number | null>();
-  const told = "T1 in progress, but its terminal w1 is no longer working: claude idle";
+  const told = "T1 in progress, but its terminal w1 is no longer working: claude idle (what it last said: spectraweaver read w1 --reply)";
   // Stopped already when the wait began: a wait in a loop is not woken again and again.
   expect(stoppedWorking(board, doing("idle"), busy, 0)).toEqual([]);
   expect(stoppedWorking(board, doing("idle"), busy, 60_000)).toEqual([]);

@@ -27,6 +27,7 @@ import {
   type TabView,
 } from "../common/protocol.ts";
 import { VERSION } from "../common/version.ts";
+import { ALARM_AFTER_TYPING_MS, alarmDue, alarmLine, parseAlarm } from "./alarm.ts";
 import { Replay } from "./replay.ts";
 import indexPage from "../web/index.html";
 import {
@@ -68,6 +69,10 @@ export interface ServerOptions {
   /** How long a terminal nobody watches is still followed, and how many such at most (tests shorten them). */
   idleFanKeepMs?: number;
   idleFansMax?: number;
+  /** How often to look whether an alarm is due (tests shorten it). */
+  alarmEveryMs?: number;
+  /** The shortest time an alarm may be set for (tests shorten it). */
+  alarmMinMs?: number;
   /** Where Claude Code and Codex keep their conversations; from the environment by default. */
   agentDirs?: AgentDirs;
   /** Where files uploaded from the browser go; uploadDir() by default. */
@@ -122,6 +127,8 @@ const REVIVAL_EVERY_MS = 15_000;
 /** How long a terminal nobody watches is still followed, and how many such at most. */
 const IDLE_FAN_KEEP_MS = 30 * 60_000;
 const IDLE_FANS_MAX = 64;
+/** How long one snapshot may keep the others waiting (see pumpSnapshots). */
+const SNAPSHOT_TURN_MS = 5000;
 /** How often the server looks at how late it is (see `pong`). */
 const HELD_TICK_MS = 100;
 const STATUS_EVERY_MS = 2000;
@@ -185,6 +192,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     agent: statuses.get(session.id),
     hidden: meta.hiddenOf(session.id) || undefined,
     atPrompt: prompts.get(session.id),
+    alarm: meta.alarmOf(session.id),
   });
   const dirs = options.agentDirs ?? agentDirs();
   const conversations = new Conversations(dirs);
@@ -394,10 +402,23 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       const op = fan.subscribed ? "snapshot" : "subscribe";
       fan.subscribed = true;
       snapshotting = true;
+      // One request never answered must not hold every other terminal's snapshot: after a while
+      // the next is asked for. The late answer, if it comes, is still this browser's snapshot.
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        clearTimeout(giveUp);
+        snapshotting = false;
+        pumpSnapshots();
+      };
+      const giveUp = setTimeout(() => {
+        log(`the daemon has not answered a snapshot of ${sessionId} for ${SNAPSHOT_TURN_MS / 1000} s; going on with the next`);
+        release();
+      }, SNAPSHOT_TURN_MS);
       // This callback runs in frame order: every output frame after it continues from the
       // snapshot's offset, so the browser is added to the fan exactly at that point.
       daemon.request({ op, session: sessionId }, (response) => {
-        snapshotting = false;
         try {
           if (fans.get(sessionId) !== fan) return;
           if (!response.ok) {
@@ -411,7 +432,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           sendJson(client, { t: "snapshot", snapshot, gen: fan.gen });
           fan.active.add(client);
         } finally {
-          pumpSnapshots();
+          release();
         }
       });
       return;
@@ -472,8 +493,23 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       case "unsub":
         unsubscribe(client, String(message.session));
         return;
+      case "task-session":
+        try {
+          control.updateTask(String(message.tab), String(message.task), { session: String(message.session) }, undefined);
+        } catch (error) {
+          if (!(error instanceof BoardError)) throw error;
+          sendJson(client, { t: "error", message: `the task was not changed: ${error.message}` });
+        }
+        return;
+      case "alarm-off":
+        if (sessions.has(String(message.session))) {
+          meta.setAlarm(String(message.session), undefined);
+          broadcastSession(String(message.session));
+        }
+        return;
       case "input":
         if (typeof message.data !== "string") return;
+        typedAt.set(String(message.session), Date.now());
         daemon.request({
           op: "input",
           session: String(message.session),
@@ -782,6 +818,31 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
 
   // ---- what the agents are doing ----------------------------------------------------------
 
+  // ---- alarms -------------------------------------------------------------------------------
+
+  /** When a browser last typed into each terminal: an alarm does not type into a line being written. */
+  const typedAt = new Map<string, number>();
+
+  /** Types its reminder into every terminal whose agent has sat idle for its alarm's time. */
+  function ringAlarms(): void {
+    if (!daemon.connected) return;
+    const now = Date.now();
+    for (const id of meta.alarmed()) {
+      const session = sessions.get(id);
+      const alarm = meta.alarmOf(id);
+      if (!session || session.exited || !alarm) continue;
+      const due = alarmDue(alarm, statuses.get(id));
+      if (due === undefined || now < due) continue;
+      if (now - (typedAt.get(id) ?? 0) < ALARM_AFTER_TYPING_MS) continue;
+      meta.setAlarm(id, { ...alarm, firedAt: now });
+      daemon.request({ op: "input", session: id, data: alarmLine(alarm) });
+      // Apart from the text, so the agent takes the Enter as a key press and not as part of a paste.
+      setTimeout(() => daemon.request({ op: "input", session: id, data: "\r" }), 200);
+      broadcastSession(id);
+    }
+  }
+  const alarmTimer = setInterval(ringAlarms, options.alarmEveryMs ?? 5000);
+
   let notingStatuses = false;
 
   /** Looks at what every terminal's agent is doing; terminals whose status changed are sent again. */
@@ -909,6 +970,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         meta.setHidden(id, patch.hidden);
         if (!patch.hidden) raise(id);
       }
+      if (patch.alarm !== undefined) meta.setAlarm(id, patch.alarm === null ? undefined : parseAlarm(patch.alarm, Date.now(), options.alarmMinMs));
       broadcastSession(id);
       return view(session);
     },
@@ -957,6 +1019,11 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         if (value === null || value === "" || (Array.isArray(value) && value.length === 0)) delete task[field];
         else task[field] = value;
       }
+      // A terminal, not the lead, that marks a task which names no terminal works on it: leads
+      // forget to name the terminal, and the task then opens none and shows no state.
+      const marks = typeof patch.status === "string" && ["wip", "done", "blocked"].includes(patch.status.trim().toLowerCase());
+      const claimed = by && sessions.has(by) && by !== current.lead && marks && !("session" in patch) && !task.session;
+      if (claimed) task.session = by;
       // Checked as a whole, as a pushed board is: a new "after" may close a circle. The board keeps
       // when its lead last pushed it, which says whether the lead keeps up; the task gets its own stamp.
       const lead = current.lead && sessions.has(current.lead) ? current.lead : undefined;
@@ -971,6 +1038,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         changed?.session && !sessions.has(changed.session)
           ? [`task "${id}": there is no terminal ${changed.session} (\`spectraweaver ls\` lists them)`]
           : [];
+      if (claimed) warnings.push(`task "${id}" named no terminal: it names this one now (${by}), which marked it; --session ID says another`);
       return { tab: meta.tabs().find((candidate) => candidate.id === tab.id)!, warnings };
     },
     removeTask: (name, id) => {
@@ -1239,6 +1307,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       clearInterval(statusTimer);
       clearInterval(idleFanTimer);
       clearInterval(heldTimer);
+      clearInterval(alarmTimer);
       daemon.stop();
       await server.stop(true);
       meta.flush();
