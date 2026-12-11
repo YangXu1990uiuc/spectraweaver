@@ -11,7 +11,7 @@ import { ownTab } from "./board-cli.ts";
 import { duration, elapsed, fail, flag, noArguments, parseFlags } from "./cli-args.ts";
 import { shellQuote } from "./server/agents.ts";
 import type { AgentReply } from "./server/control-api.ts";
-import { daemonCall, daemonHello, serverCall } from "./client.ts";
+import { callServer, daemonCall, daemonHello, serverAccess, serverAccessWithin, serverCall } from "./client.ts";
 import { type Paths, resolvePaths } from "./common/paths.ts";
 import { readMark, writeMark } from "./wait-mark.ts";
 import {
@@ -196,6 +196,12 @@ type WaitState = (typeof WAIT_STATES)[number];
 /** By default, any way of no longer working (a lifted limit is a stop, so it counts already). */
 const DEFAULT_UNTIL: readonly WaitState[] = ["idle", "waiting", "stopped", "exited"];
 const WAIT_POLL_MS = 1000;
+/** How long one look at the server may take; one that takes longer is tried again at the next. */
+const WAIT_REQUEST_MS = 5000;
+/** A server that has not answered for this long is gone, not restarting: the wait ends, and says so. */
+const WAIT_SERVER_GONE_MS = 60_000;
+/** How long after its timeout a wait ends by its own clock, if a look at the server still holds it. */
+const WAIT_GRACE_MS = 10_000;
 /**
  * A wait wakes up after this long even if nothing happened, for its agent to look in on
  * everything: a job that hangs keeps its terminal working, and nothing else would wake it.
@@ -265,9 +271,48 @@ export async function cmdWait(args: string[]): Promise<void> {
   const self = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
   /** Since when what a wait reports at once has been waiting to be told: the mark's time. */
   let sinceMark: number | undefined;
+  // Where the server is and its token, read once: the wait asked the two files for them at every
+  // look, some seven thousand reads in half an hour, and a read of a file that does not answer (a
+  // home directory on a network filesystem that has stalled) holds the whole command, its timeout
+  // with it. A wait is known to have sat for hours past its timeout with nothing to show.
+  let access = serverAccess(paths);
+  if (!access) fail("wait asks the server what the agents are doing; start it with `spectraweaver up`");
+  // The timeout by a clock of its own too, whatever a look at the server is waiting for.
+  const guard =
+    deadline === Infinity
+      ? undefined
+      : setTimeout(() => {
+          console.log(`${timeout} passed. The wait's last look at the server had not come back ${WAIT_GRACE_MS / 1000}s after that: ended by its own clock. Look in on them (spectraweaver board status, ls).`);
+          process.exit(WAIT_TIMED_OUT);
+        }, deadline - Date.now() + WAIT_GRACE_MS);
+  /** Since when the server has not answered, how often it was asked meanwhile, and what went wrong last. */
+  let silent: { since: number; tries: number; error: string } | undefined;
   for (let first = true; ; first = false) {
-    const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions");
-    if (!listed) fail("wait asks the server what the agents are doing; start it with `spectraweaver up`");
+    let listed: Listing;
+    let found: TabView | undefined;
+    try {
+      listed = await callServer<Listing>(access, "GET", "/api/v1/sessions", undefined, WAIT_REQUEST_MS);
+      if (boardQuery) found = (await callServer<{ tab: TabView }>(access, "GET", boardQuery, undefined, WAIT_REQUEST_MS)).tab;
+      silent = undefined;
+    } catch (error) {
+      const message = (error as Error).message;
+      // The first look has to work: a wait that cannot begin says why at once.
+      if (first) fail(message);
+      // Later, a look that fails is a server being restarted, or busy: the wait goes on, and
+      // looks again where the server is (another port, another token) without waiting for a file.
+      silent ??= { since: Date.now(), tries: 0, error: message };
+      silent.tries++;
+      silent.error = message;
+      const since = `${localTime(silent.since, Date.now())} (asked ${silent.tries} time${silent.tries === 1 ? "" : "s"}; the last: ${message})`;
+      if (Date.now() >= deadline) {
+        console.log(`${timeout} passed. The server has not answered since ${since}, so what the agents are doing is not known: \`spectraweaver status\` says whether it runs.`);
+        process.exit(WAIT_TIMED_OUT);
+      }
+      if (Date.now() - silent.since >= WAIT_SERVER_GONE_MS) fail(`the server has not answered since ${since}: \`spectraweaver status\` says whether it runs`);
+      access = (await serverAccessWithin(paths, WAIT_REQUEST_MS)) ?? access;
+      await Bun.sleep(Math.min(WAIT_POLL_MS, Math.max(0, deadline - Date.now())));
+      continue;
+    }
     const sessions = new Map(listed.sessions.map((session) => [session.id, session]));
     if (first) {
       const unknown = ids.filter((id) => !sessions.has(id));
@@ -281,8 +326,7 @@ export async function cmdWait(args: string[]): Promise<void> {
       return counts && (!changed || moved.has(id));
     });
     let boardChanges: string[] = [];
-    if (boardQuery) {
-      const found = (await serverCall<{ tab: TabView }>(paths, "GET", boardQuery))!.tab;
+    if (found) {
       const board = found.board;
       boardTab = found.id;
       boardNow = board;
@@ -290,7 +334,7 @@ export async function cmdWait(args: string[]): Promise<void> {
       if (!before) {
         // Not from now, but from what this terminal last saw of the board: what changed, and who
         // stopped, while it was busy with the last wake-up is told first.
-        const mark = readMark(paths, self, found.id);
+        const mark = await readMark(paths, self, found.id);
         before = mark ? new Map(mark.tasks.map((task) => [task.id, task])) : tasks;
         if (mark) {
           sinceMark = mark.at;
@@ -310,8 +354,8 @@ export async function cmdWait(args: string[]): Promise<void> {
       }
     }
     /** What this terminal has now seen of the board: the next wait starts from it. */
-    const leaveMark = () => {
-      if (boardTab !== undefined) writeMark(paths, self, { tab: boardTab, at: now, tasks: boardNow?.tasks ?? [], busy: Object.fromEntries(busy) }, new Set(sessions.keys()));
+    const leaveMark = async () => {
+      if (boardTab !== undefined) await writeMark(paths, self, { tab: boardTab, at: now, tasks: boardNow?.tasks ?? [], busy: Object.fromEntries(busy) }, new Set(sessions.keys()));
     };
     const tabs = new Map(listed.tabs.map((tab) => [tab.id, tab]));
     // A terminal closed meanwhile is gone from the list: it is named by its id.
@@ -324,8 +368,10 @@ export async function cmdWait(args: string[]): Promise<void> {
     if (boardChanges.length > 0 || terminalsDone) {
       for (const line of boardChanges) console.log(line);
       if (terminalsDone) show(reached);
-      leaveMark();
-      return;
+      await leaveMark();
+      // Ended here, and not when nothing is left to wait for: a file that never answers would be.
+      clearTimeout(guard);
+      process.exit(0);
     }
     if (Date.now() >= deadline) {
       // Time to look in: each terminal waited on (with --board alone, those of the board's tab) and
@@ -349,7 +395,7 @@ export async function cmdWait(args: string[]): Promise<void> {
       }
       show(others);
       for (const line of askLines(boardNow)) console.log(line);
-      leaveMark();
+      await leaveMark();
       process.exit(WAIT_TIMED_OUT);
     }
     await Bun.sleep(Math.min(WAIT_POLL_MS, Math.max(0, deadline - Date.now())));
@@ -360,7 +406,7 @@ export async function cmdWait(args: string[]): Promise<void> {
  * Leaves the mark of a terminal that was just shown a tab's whole board (`board status`, `board
  * show`): nothing up to now is news to its next `wait --board`.
  */
-export function markSeen(paths: Paths, tab: TabView, sessions: readonly SessionView[], now: number): void {
+export async function markSeen(paths: Paths, tab: TabView, sessions: readonly SessionView[], now: number): Promise<void> {
   const self = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
   if (!self || !tab.board) return;
   const byId = new Map(sessions.map((session) => [session.id, session]));
@@ -369,7 +415,7 @@ export function markSeen(paths: Paths, tab: TabView, sessions: readonly SessionV
     const session = task.status === "wip" && task.session && task.session !== self ? byId.get(task.session) : undefined;
     if (session && waitStates(session, now).has("working")) busy[session.id] = null;
   }
-  writeMark(paths, self, { tab: tab.id, at: now, tasks: tab.board.tasks, busy }, new Set(byId.keys()));
+  await writeMark(paths, self, { tab: tab.id, at: now, tasks: tab.board.tasks, busy }, new Set(byId.keys()));
 }
 
 /**

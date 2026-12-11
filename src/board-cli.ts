@@ -230,7 +230,7 @@ export async function cmdBoard(args: string[]): Promise<void> {
       }
       for (const line of boardStatus(found.tab, listed.sessions, now, replies)) console.log(line);
       // It has seen the whole board now: its next `wait --board` starts from here.
-      markSeen(paths, found.tab, listed.sessions, now);
+      await markSeen(paths, found.tab, listed.sessions, now);
       return;
     }
     case "show": {

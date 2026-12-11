@@ -99,6 +99,71 @@ export function serverUrl(host: string, port: number): string {
   return `http://${shown}:${port}`;
 }
 
+/** Where the server is, and the token that signs a command in to it. */
+export interface ServerAccess {
+  url: string;
+  token: string;
+}
+
+/** What a promise gives, or undefined if it fails or takes longer than `ms`. */
+export function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    const done = (value: T | undefined) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(done, () => done(undefined));
+  });
+}
+
+/** The server's address and token, from the two files that hold them; null if no server runs. */
+export function serverAccess(paths: Paths): ServerAccess | null {
+  const server = readServerState(paths);
+  if (!server) return null;
+  try {
+    return { url: serverUrl(server.host, server.port), token: readFileSync(paths.tokenFile, "utf8").trim() };
+  } catch {
+    throw new Error(`cannot read the login token (${paths.tokenFile}); restart the server with \`spectraweaver up\``);
+  }
+}
+
+/**
+ * The same, read without holding the command up: undefined if the files do not answer within
+ * `ms`, or no server runs. For a command that goes on for a long time (`wait`) and looks again
+ * where the server is after it stopped answering: a file on a network filesystem that has
+ * stalled never returns from a plain read, and no timer of the command's runs meanwhile.
+ */
+export async function serverAccessWithin(paths: Paths, ms: number): Promise<ServerAccess | undefined> {
+  const read = (async () => {
+    const state = JSON.parse(await Bun.file(paths.serverStateFile).text()) as ServerState;
+    if (!isAlive(state.pid)) return undefined;
+    return { url: serverUrl(state.host, state.port), token: (await Bun.file(paths.tokenFile).text()).trim() };
+  })();
+  return within(read, ms);
+}
+
+/** Calls the server's interface for the command line at a known address; throws with the server's message if it refuses. */
+export async function callServer<T>(
+  access: ServerAccess,
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+  timeoutMs = 10_000,
+): Promise<T> {
+  const response = await fetch(`${access.url}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${access.token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (response.status === 404 && (await response.clone().text()) === "not found") {
+    throw new Error("the server predates this command; restart it with `spectraweaver down` and `spectraweaver up`");
+  }
+  if (!response.ok) throw new Error((await response.text()) || `the server answered ${response.status}`);
+  return (await response.json()) as T;
+}
+
 /**
  * Calls the server's interface for the command line (/api/v1/...). Null if no server runs;
  * throws with the server's message if it refuses.
@@ -110,23 +175,6 @@ export async function serverCall<T>(
   body?: unknown,
   timeoutMs = 10_000,
 ): Promise<T | null> {
-  const server = readServerState(paths);
-  if (!server) return null;
-  let token: string;
-  try {
-    token = readFileSync(paths.tokenFile, "utf8").trim();
-  } catch {
-    throw new Error(`cannot read the login token (${paths.tokenFile}); restart the server with \`spectraweaver up\``);
-  }
-  const response = await fetch(`${serverUrl(server.host, server.port)}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (response.status === 404 && (await response.clone().text()) === "not found") {
-    throw new Error("the server predates this command; restart it with `spectraweaver down` and `spectraweaver up`");
-  }
-  if (!response.ok) throw new Error((await response.text()) || `the server answered ${response.status}`);
-  return (await response.json()) as T;
+  const access = serverAccess(paths);
+  return access ? callServer<T>(access, method, path, body, timeoutMs) : null;
 }

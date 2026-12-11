@@ -86,7 +86,9 @@ says so when the ID it is given is another tab's:
                         status, so nothing between two waits is lost. After
                         --timeout (30m by default; none waits for ever) it returns anyway,
                         with status 124 and how long each has been doing what it does: time
-                        to look in
+                        to look in. The timeout holds whatever the server does: a wait goes
+                        on through a restart of the server, and ends at its timeout (saying
+                        so) if the server has stopped answering
   spectraweaver alarm [--every 30m [TEXT...] | off] [--for ID]
                         a reminder typed into a terminal (this one, or --for another) each
                         time its agent has sat idle that long, for ever: for a coordinator
