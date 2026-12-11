@@ -562,6 +562,13 @@ code {
   border-color: rgba(0, 0, 0, 0.2);
 }
 
+/* Neither working nor idle nor anything known: drawn unlike every state that is. */
+.badge.agent.unknown {
+  color: rgba(0, 0, 0, 0.65);
+  background: transparent;
+  border: 1px dashed rgba(0, 0, 0, 0.45);
+}
+
 .badge.agent.waiting {
   color: #1b1b1b;
   background: #f5a623;
@@ -1347,6 +1354,11 @@ dialog section {
   color: #d5e4f8;
   background: #1d2b40;
   border-color: #4f7fc0;
+}
+
+/* In progress, and what its agent is doing is not known: neither at work nor stopped, and drawn as neither. */
+.task.unknown {
+  border-style: dashed;
 }
 
 .task.status-done {

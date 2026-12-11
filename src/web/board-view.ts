@@ -3,7 +3,7 @@
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
 // A tab's task board as a window (DESIGN.md §8.7): the tasks a coordinating agent pushed, as a
-// graph of what waits for what. A task that needs someone (board-attention.ts) is bright, says
+// graph of what waits for what. A task that needs someone (common/attention.ts) is bright, says
 // why, and is listed above the graph; the others are quiet, tinted by the status their agent
 // gave them. A click shows a task's details; a double click opens its terminal, and a right
 // click has the rest (put it away, end it, say which terminal works on it). The window moves
@@ -11,7 +11,7 @@
 
 import type { BoardDirection, BoardTask, Frame, SessionView, TabView, TaskStatus } from "../common/protocol.ts";
 import { putBy } from "../common/board-terminals.ts";
-import { type Attention, boardAlarms, type Needing, needing } from "./board-attention.ts";
+import { type Attention, boardAlarms, type Needing, needing } from "../common/attention.ts";
 import { type BoardLayout, type Direction, fitScale, layoutBoard, pickLayout, type Size } from "./board-layout.ts";
 import { agentLive, type TaskLive, taskLive } from "./board-live.ts";
 import { ago, el, loadSetting, saveSetting } from "./dom.ts";
@@ -639,7 +639,8 @@ export class BoardWindow {
       const live = lives.get(task.id) ?? null;
       const why = whys.get(task.id);
       // One that needs someone is bright, in the colour of whom it waits for; the others are quiet.
-      const className = `task status-${task.status}${why ? ` need need-${why.tone}` : ""}${this.selected === task.id ? " selected" : ""}`;
+      const unknown = !why && task.status === "wip" && live?.kind === "unknown";
+      const className = `task status-${task.status}${why ? ` need need-${why.tone}` : ""}${unknown ? " unknown" : ""}${this.selected === task.id ? " selected" : ""}`;
       if (card.className !== className) card.className = className;
       // Its content is rebuilt only when it changed: a card's text replaced under the pointer
       // would lose the click (and the double click) on it.

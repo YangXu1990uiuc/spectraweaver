@@ -10,7 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentActivity, AgentStatus, Board, SessionView, TabView } from "../src/common/protocol.ts";
-import { STALL_SETTLE_MS, stoppedWorking } from "../src/control.ts";
+import { agentText, STALL_SETTLE_MS, stoppedWorking } from "../src/control.ts";
 import { type DaemonHandle, startDaemon } from "../src/daemon/daemon.ts";
 import { type ServerHandle, startServer } from "../src/server/server.ts";
 import { fixture, TEST_SHELL, tempPaths } from "./helpers.ts";
@@ -56,7 +56,6 @@ beforeAll(async () => {
     log: () => {},
     revivalEveryMs: 200,
     statusEveryMs: 100,
-    statusQuietMs: 300,
     alarmEveryMs: 100,
     alarmMinMs: 1000,
     agentDirs: { claude: claudeDir, codex: codexDir },
@@ -156,6 +155,30 @@ test("terminals opened from the command line land in their tab, and their agents
 
   await cli("send", id, "/busy");
   await eventually(() => agentOf(id), (agent) => expectAgent(agent, { activity: "working" }), "claude working");
+  // Since when it works, its files do not say: as long as the server has watched, at least.
+  expect((await agentOf(id))?.sinceSeen).toBe(true);
+  expect(await cli("ls")).toMatch(/claude working\s+w1/);
+
+  // Its hooks, where the person installed them, say what its files lack. As the agent runs one:
+  // the event on standard input, in its terminal; it prints nothing, whatever it is given.
+  const conversation = /working on (\S+)/.exec(await cli("read", id))![1]!;
+  const hook = (payload: object) => run(["hook", "claude"], JSON.stringify({ session_id: conversation, ...payload }), { SPECTRAWEAVER_SESSION_ID: id });
+  const began = Date.now();
+  const told = await hook({ hook_event_name: "UserPromptSubmit", prompt: "fix it" });
+  expect([told.code, told.out, told.err]).toEqual([0, "", ""]);
+  await hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "bun test", description: "Run the tests" } });
+  await hook({ hook_event_name: "PostModelSwitch", from_model: "claude-fake-1", to_model: "claude-fake-2" });
+  const hooked = await eventually(() => agentOf(id), (agent) => agent?.tool !== undefined && agent.model === "claude-fake-2", "what its hooks told");
+  expect(hooked).toMatchObject({ activity: "working", tool: { name: "Bash", what: "Run the tests · bun test" } });
+  expect(hooked?.sinceSeen).toBeUndefined();
+  expect(hooked!.since! - began).toBeLessThan(5000);
+  await hook({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: "t1" });
+  await eventually(() => agentOf(id), (agent) => agent?.tool === undefined && agent?.toolAt !== undefined, "the tool call over");
+  // Events of another conversation are another agent's; nonsense, and a hook run outside any terminal, do nothing.
+  await run(["hook", "claude"], JSON.stringify({ session_id: "another", hook_event_name: "PostModelSwitch", to_model: "claude-other" }), { SPECTRAWEAVER_SESSION_ID: id });
+  expect([(await run(["hook", "claude"], "not json", { SPECTRAWEAVER_SESSION_ID: id })).code, (await run(["hook", "claude"], '{"hook_event_name":"Stop"}')).out]).toEqual([0, ""]);
+  await Bun.sleep(500);
+  expect((await agentOf(id))?.model).not.toBe("claude-other");
   // Text sent to an agent at work, or with a dialog open, is typed in all the same: send says what it met.
   expect((await run(["send", id, "/wait"])).err).toBe(`note: ${id}'s agent is in the middle of a turn: the text waits in its input until it takes it, and keys sent meanwhile are typed into that text\n`);
   await eventually(() => agentOf(id), (agent) => expectAgent(agent, { activity: "waiting", reason: "needs you" }), "claude waiting");
@@ -222,6 +245,61 @@ test("terminals opened from the command line land in their tab, and their agents
   await cli("close", id);
   await eventually(() => session(id), (found) => found === undefined, "the terminal closed");
 }, 90_000);
+
+test("an agent's state in words says what is not the agent's own word", () => {
+  const now = 1_800_000_000_000;
+  const hour = 3_600_000;
+  // A time the server only watched is at least that long.
+  expect(agentText({ name: "claude", activity: "idle", since: now - 3 * hour, sinceSeen: true }, now)).toBe("claude idle 3h+");
+  expect(agentText({ name: "claude", activity: "idle", since: now - 3 * hour }, now)).toBe("claude idle 3h");
+  // A model a /model command may have changed since is its last reply's, not "the" model.
+  expect(agentText({ name: "claude", activity: "working", model: "claude-sonnet-5-5", modelChanged: true }, now)).toBe("claude/sonnet-5-5 (its last reply's; a /model since) working");
+  expect(agentText({ name: "codex", activity: "waiting", reason: "needs approval", fromScreen: true }, now)).toBe("codex waiting: needs approval (read off its screen)");
+  // With hooks: the tool call it has been in for a while, or that it has ended none for a while.
+  expect(agentText({ name: "claude", activity: "working", since: now - 3 * hour, tool: { name: "Bash", since: now - 2.5 * hour, what: "Run the sweep · bun sweep.ts" } }, now)).toBe(
+    "claude working 3h, in Bash 2h30m: Run the sweep · bun sweep.ts",
+  );
+  expect(agentText({ name: "claude", activity: "working", since: now - 3 * hour, tool: { name: "Read", since: now - 2000 } }, now)).toBe("claude working 3h");
+  expect(agentText({ name: "claude", activity: "working", since: now - 3 * hour, toolAt: now - 40 * 60_000 }, now)).toBe("claude working 3h, no tool call for 40m");
+  expect(agentText({ name: "claude", activity: "unknown" }, now)).toBe("claude unknown");
+});
+
+test("hooks install writes the agents' own configuration, beside what is there, and uninstall takes it out", async () => {
+  const settings = join(env.CLAUDE_CONFIG_DIR!, "settings.json");
+  const codexHooks = join(env.CODEX_HOME!, "hooks.json");
+  const theirs = `${JSON.stringify({ model: "opus", hooks: { Stop: [{ hooks: [{ type: "command", command: "true" }] }] } }, null, 2)}\n`;
+  writeFileSync(settings, theirs);
+  expect(await cli("hooks")).toBe(`Claude Code: not installed (${settings})\nCodex: not installed (${codexHooks})\n`);
+  const installed = await cli("hooks", "install");
+  expect(installed).toContain(`Claude Code: installed in ${settings} (10 events; the file as it was: ${settings}.before-spectraweaver)`);
+  expect(installed).toContain(`Codex: installed in ${codexHooks} (7 events`);
+  expect(installed).toContain("run /hooks, and trust these");
+  expect(readFileSync(`${settings}.before-spectraweaver`, "utf8")).toBe(theirs);
+  const written = JSON.parse(readFileSync(settings, "utf8")) as { model: string; hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+  expect(written.model).toBe("opus");
+  expect(written.hooks.Stop!.map((group) => group.hooks[0]!.command)[0]).toBe("true");
+  expect(await cli("hooks", "status", "claude")).toBe(`Claude Code: installed (${settings}), for 10 events\n`);
+  expect(await cli("hooks", "install", "claude")).toContain("already installed, nothing changed");
+  // The command as written runs: outside a SpectraWeaver terminal it ends at its first test, and in
+  // one it passes the event on, silently either way.
+  const command = written.hooks.PreToolUse![0]!.hooks[0]!.command;
+  expect(command).toMatch(/^\[ -z "\$SPECTRAWEAVER_SESSION_ID" \] \|\| .* hook claude$/);
+  for (const inTerminal of [{}, { SPECTRAWEAVER_SESSION_ID: "00000000" }]) {
+    const child = Bun.spawn(["sh", "-c", command], { env: { ...env, ...inTerminal }, stdin: new TextEncoder().encode('{"hook_event_name":"Stop"}'), stdout: "pipe", stderr: "pipe" });
+    expect([await child.exited, await new Response(child.stdout).text(), await new Response(child.stderr).text()]).toEqual([0, "", ""]);
+  }
+  expect(await cli("hooks", "print", "codex")).toContain('"PermissionRequest"');
+  await cli("hooks", "uninstall");
+  expect(readFileSync(settings, "utf8")).toBe(theirs);
+  expect(JSON.parse(readFileSync(codexHooks, "utf8"))).toEqual({});
+  expect((await run(["hooks", "install", "gemini"])).err).toContain("usage: spectraweaver hooks");
+  // A file that is not JSON is left as it is.
+  writeFileSync(settings, "{ not json");
+  const refused = await run(["hooks", "install", "claude"]);
+  expect([refused.code, readFileSync(settings, "utf8")]).toEqual([1, "{ not json"]);
+  expect(refused.err).toContain("is not valid JSON");
+  rmSync(settings);
+});
 
 test("wait returns once a terminal stops working, or gives up", async () => {
   const id = (await cli("new", "--tab", "Waits", "--cwd", project, "--", "claude")).trim();

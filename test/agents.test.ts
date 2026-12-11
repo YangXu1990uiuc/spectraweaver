@@ -3,7 +3,7 @@
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
 import { expect, test } from "bun:test";
-import { AGENTS, carriedFlags, detectAgent, programIndex, resumeCommand } from "../src/server/agents.ts";
+import { AGENTS, carriedFlags, detectAgent, flagsForModel, programIndex, resumeCommand } from "../src/server/agents.ts";
 
 const claude = AGENTS.find((agent) => agent.name === "claude")!;
 const codex = AGENTS.find((agent) => agent.name === "codex")!;
@@ -61,4 +61,20 @@ test("a conversation named on the command line is recognised", () => {
   expect(codex.conversationInArgs(["--yolo", "resume", id])).toBe(id);
   expect(codex.conversationInArgs(["resume", "--last"])).toBeNull();
   expect(codex.conversationInArgs([id])).toBeNull(); // a prompt, not a resume
+});
+
+test("a conversation is resumed with the model that last answered it, not the one it was first started with", () => {
+  // Started on sonnet, switched to opus with /model: resumed with the first flag, it was back on sonnet.
+  expect(flagsForModel(["--model", "sonnet", "--dangerously-skip-permissions"], "claude-opus-5-5")).toEqual(["--model", "claude-opus-5-5", "--dangerously-skip-permissions"]);
+  expect(flagsForModel(["--model=sonnet"], "claude-opus-5-5")).toEqual(["--model=claude-opus-5-5"]);
+  expect(flagsForModel(["-m", "gpt-5.2-codex"], "gpt-5.3-codex")).toEqual(["-m", "gpt-5.3-codex"]);
+  // A flag that names the same model, in short or with a context size, stays as it was written.
+  expect(flagsForModel(["--model", "opus[1m]"], "claude-opus-5-5")).toEqual(["--model", "opus[1m]"]);
+  expect(flagsForModel(["--model", "claude-opus-5-5"], "claude-opus-5-5")).toEqual(["--model", "claude-opus-5-5"]);
+  expect(flagsForModel(["-m", "gpt-5.3"], "gpt-5.3-codex")).toEqual(["-m", "gpt-5.3"]);
+  // A word that names no one model is not second-guessed; nor is anything, when the model is not known.
+  expect(flagsForModel(["--model", "opusplan"], "claude-sonnet-5-5")).toEqual(["--model", "opusplan"]);
+  expect(flagsForModel(["--model", "sonnet"], undefined)).toEqual(["--model", "sonnet"]);
+  // No flag: the agent's own default, or what it restores for the conversation itself.
+  expect(flagsForModel(["--dangerously-skip-permissions"], "claude-opus-5-5")).toEqual(["--dangerously-skip-permissions"]);
 });

@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
-// Which tasks of a board need someone, and why (DESIGN.md §8.7). A card's colour used to be the
+// Which tasks of a board need someone, and why (DESIGN.md §8.7): one rule, for the board in the
+// browser and for `ls`, `board status` and `wait` on the command line. It was written twice, with
+// an agent idle on its task counting after a minute on the page and at once on the command line,
+// and a task whose terminal was closed red on the page and missing from `ls`: the person and the
+// coordinator looked at two different lists. A card's colour used to be the
 // status its agent declared, with what SpectraWeaver saw for itself as a ring or a mark on top:
 // a task "in progress" whose worker had sat idle for hours was as blue as one at work. Now a
 // task that needs someone looks unlike every task that does not, says why in words, and is
 // listed above the graph; the declared status only colours the quiet ones.
 
-import type { Board, BoardTask, SessionView, TabView } from "../common/protocol.ts";
-import { clockTime, shortAge } from "./board-live.ts";
+import type { Board, BoardTask, SessionView, TabView } from "./protocol.ts";
+import { clockTime, shortAge } from "./words.ts";
 
 /** Whom it waits for: the person; someone at once (nothing will go on); someone, less urgently. */
 export type Tone = "you" | "red" | "amber";
@@ -57,7 +61,8 @@ export function attention(task: BoardTask, board: Board, session: SessionView | 
         return { tone: "red", label: `stopped: ${agent.reason ?? "an error"}${lifts}`, text: agent.detail, since: agent.since, own: true };
       }
       if (agent.warning) return { tone: "red", label: agent.warning, text: agent.detail, since: agent.since, own: true };
-      if (agent.activity === "waiting") return { tone: "amber", label: agent.reason ?? "needs you", text: agent.detail, since: agent.since, own: true };
+      // One read off its screen says so: the agent's own record does not tell, and a screen shows anything it printed.
+      if (agent.activity === "waiting") return { tone: "amber", label: `${agent.reason ?? "needs you"}${agent.fromScreen ? " (screen)" : ""}`, text: agent.detail, since: agent.since, own: true };
     } else if (wip && session.atPrompt) {
       return { tone: "red", label: "not running", text: "In progress, but its shell waits at a prompt: nothing runs in it." };
     }
@@ -67,7 +72,7 @@ export function attention(task: BoardTask, board: Board, session: SessionView | 
   if (wip && agent?.activity === "idle" && (agent.since === undefined || now - agent.since >= STALL_AFTER_MS)) {
     return {
       tone: "amber",
-      label: agent.since === undefined ? "idle" : `idle ${shortAge(now - agent.since)}`,
+      label: agent.since === undefined ? "idle" : `idle ${shortAge(now - agent.since)}${agent.sinceSeen ? "+" : ""}`,
       text: "In progress, but its agent sits idle: nothing goes on until someone tells it to.",
       since: agent.since,
     };
@@ -118,4 +123,14 @@ export function boardAlarms(
     }
   }
   return counts;
+}
+
+/**
+ * Whether a task in progress is not going on because of its terminal: closed, exited, stopped by
+ * an error, a dialog open, nothing running in it, or its agent idle for a minute. What `ls` marks
+ * on the terminal and `board status` lists first; a question or "blocked" is said on the task
+ * itself, and is no stall.
+ */
+export function stalled(task: BoardTask, why: Attention | null): boolean {
+  return task.status === "wip" && why !== null && why.tone !== "you" && !why.said && !why.minor;
 }

@@ -20,7 +20,7 @@ import {
 import { boardName } from "../common/board-terminals.ts";
 import { everyText } from "../common/every.ts";
 import { agentLive } from "./board-live.ts";
-import { boardAlarms } from "./board-attention.ts";
+import { boardAlarms } from "../common/attention.ts";
 import { BoardWindow, DEFAULT_BOARD_FRAME } from "./board-view.ts";
 import { adoptFormerSettings, el, type Grid, loadSetting, parseGrid, randomId, saveSetting, writeClipboard } from "./dom.ts";
 import { detectPlatform } from "./keymap.ts";
@@ -932,10 +932,14 @@ class Tile {
     const reason = agent.reason ? ` (${agent.reason})` : "";
     badge.title = [
       `${agent.name}: ${agent.activity}${reason}`,
+      agent.activity === "unknown" && "Its own record of itself does not say what it is doing, and nothing is guessed from its screen. With its hooks installed (spectraweaver hooks install) it says more.",
+      agent.fromScreen && "Read off its screen: its own record does not say, and a screen shows whatever it printed.",
       agent.warning && `warning: ${agent.warning}`,
       agent.detail,
+      agent.tool && `in ${agent.tool.name} since ${new Date(agent.tool.since).toLocaleTimeString()}${agent.tool.what ? `: ${agent.tool.what}` : ""}`,
+      agent.since !== undefined && `${agent.sinceSeen ? "seen so since" : "since"} ${new Date(agent.since).toLocaleString()}`,
       agent.resetsAt !== undefined && `the limit lifts ${new Date(agent.resetsAt).toLocaleString()}`,
-      agent.model && `model: ${agent.model}`,
+      agent.model && (agent.modelChanged ? `model: its last reply came from ${agent.model}; a /model command came since, and the next may come from another` : `model: ${agent.model}`),
     ]
       .filter(Boolean)
       .join("\n");

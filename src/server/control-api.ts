@@ -7,6 +7,7 @@
 // as the same user and reads it from the token file, and a web page cannot send the header
 // without a CORS preflight, which the server never answers.
 
+import { type HookEvent, parseHookEvent } from "../common/hook-event.ts";
 import { NEW_TERMINAL_SIZE, type SessionView, type TabView } from "../common/protocol.ts";
 import { safeEqual } from "./auth.ts";
 import { BoardError } from "./board.ts";
@@ -45,6 +46,8 @@ export interface Control {
    */
   /** `alarm`: as parseAlarm takes it, or null to turn it off. */
   update(id: string, patch: { banner?: string; tab?: string; hidden?: boolean; alarm?: unknown }): SessionView | null;
+  /** What a terminal's agent told through one of its hooks; false if there is no such terminal. */
+  hook(id: string, event: HookEvent): boolean;
   /** A tab, with its board if it has one; null if no tab has that name or id. */
   board(tab: string): TabView | null;
   /** Sets a tab's board (a name no tab has makes a tab); throws BoardError if the board is not valid. */
@@ -134,6 +137,16 @@ export function controlRoutes(control: Control, token: () => string | null, host
         } catch (error) {
           return failed(error);
         }
+      },
+    },
+    // An agent's hook, passed on by `spectraweaver hook` from the terminal it runs in.
+    "/api/v1/sessions/:id/hook": {
+      POST: async (request: Request & { params: { id: string } }) => {
+        const refused = authorized(request);
+        if (refused) return refused;
+        const event = parseHookEvent((await body(request)).event);
+        if (!event) return new Response("not a hook event", { status: 400 });
+        return control.hook(request.params.id, event) ? Response.json({}) : new Response(`no such session: ${request.params.id}`, { status: 404 });
       },
     },
     "/api/v1/sessions/:id/reply": {

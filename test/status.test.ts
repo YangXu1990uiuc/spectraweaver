@@ -3,10 +3,13 @@
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
 import { describe, expect, test } from "bun:test";
+import { hookEvent } from "../src/common/hook-event.ts";
 import type { ScreenText } from "../src/common/protocol.ts";
+import { applyHook, type HookState } from "../src/server/hooks.ts";
 import {
   backgroundShells,
   claudeModel,
+  claudeModelChanged,
   claudeReply,
   claudeStatus,
   claudeStop,
@@ -14,9 +17,9 @@ import {
   codexReply,
   codexStatus,
   codexTurn,
+  dialogShown,
   dialogText,
   limitResets,
-  screenSignals,
 } from "../src/server/status.ts";
 
 const NOW = 1_800_000_000_000;
@@ -101,24 +104,89 @@ describe("Claude Code", () => {
     });
   });
 
-  test("a version that writes no status is read from the screen", () => {
-    expect(claudeStatus({}, [], screen(["> fix it", "API Error: 529 overloaded"]), NOW)).toEqual({
-      activity: "stopped",
-      reason: "at capacity",
-      detail: "API Error: 529 overloaded",
+  test("where its own record says nothing, nothing is made up from the screen", () => {
+    // It was: printing in the last three seconds is working, quiet with an error on the screen is stopped, else idle.
+    expect(claudeStatus({}, [], screen(["> fix it", "API Error: 529 overloaded"]), NOW)).toBeNull();
+    expect(claudeStatus(null, [], screen(["working…"], 100), NOW)).toBeNull();
+    expect(claudeStatus(null, null, null, NOW)).toBeNull();
+    // An error the transcript records is a stop whatever the registry lacks.
+    expect(claudeStatus({}, [user("hi"), apiError("overloaded", "API Error: Overloaded")], null, NOW)?.reason).toBe("at capacity");
+  });
+
+  test("the screen does not overrule the registry: an idle agent whose reply ends on a question is idle", () => {
+    // Read as "waiting: needs you" before: the question in the reply, and "❯ " of the prompt echoed above it.
+    const ended = screen([
+      "❯ tidy up the build scripts",
+      "● I found three scripts that are unused. Removing them changes the release job.",
+      "  Do you want to proceed?",
+      "─".repeat(100),
+      "❯",
+      "─".repeat(100),
+      "  ⏸ manual mode on · ? for shortcuts",
+    ]);
+    expect(claudeStatus({ status: "idle", statusUpdatedAt: NOW - 3_600_000 }, [user("tidy up"), reply("Do you want to proceed?")], ended, NOW)).toEqual({
+      activity: "idle",
+      since: NOW - 3_600_000,
     });
-    expect(claudeStatus(null, null, screen(["working…"], 100), NOW)?.activity).toBe("working");
-    expect(claudeStatus(null, null, screen(["Do you want to proceed?", "❯ 1. Yes", "  2. No"]), NOW)?.activity).toBe(
-      "waiting",
-    );
-    // A dialog shown before its prompt starts, which its registry does not report.
+    // Nor does a status line that counts shells turn idle into working: the registry says "shell" when one runs.
+    const footer = screen(["● started", "─".repeat(100), "❯", "─".repeat(100), "  ⏸ manual mode on · 2 shells · ↓ to manage"]);
+    expect(claudeStatus({ status: "idle" }, [], footer, NOW)).toEqual({ activity: "idle" });
+  });
+
+  test("a dialog before its first prompt, which its registry does not report, is read off the screen and marked so", () => {
     const trust = screen([" Quick safety check: Is this a project you created or one you trust?", " ❯ No, exit", "   Yes, I trust this folder", " Enter to confirm · Esc to cancel"]);
-    expect(claudeStatus({ status: "idle" }, [], trust, NOW)).toEqual({
+    // Only while the conversation has no file yet: then nothing it said can be on the screen.
+    expect(claudeStatus({ status: "idle" }, null, trust, NOW)).toEqual({
       activity: "waiting",
       reason: "needs you",
       detail: "Quick safety check: Is this a project you created or one you trust?",
+      fromScreen: true,
     });
-    expect(claudeStatus(null, null, null, NOW)).toBeNull();
+    expect(claudeStatus(null, null, trust, NOW)?.fromScreen).toBe(true);
+    expect(claudeStatus({ status: "idle" }, [user("hi"), reply("hello")], trust, NOW)).toEqual({ activity: "idle" });
+  });
+
+  test("its hooks say what its files lack: since when a turn runs, how many shells, the error's kind", () => {
+    const told = (...events: object[]) => {
+      let state: HookState | undefined;
+      let at = NOW - 60 * 60_000;
+      for (const payload of events) state = applyHook(state, hookEvent("claude", payload)!, (at += 60_000));
+      return state;
+    };
+    const begun = told({ hook_event_name: "UserPromptSubmit", session_id: "c1", prompt: "go" });
+    expect(claudeStatus({ status: "busy" }, [], null, NOW, begun)).toEqual({ activity: "working", since: NOW - 59 * 60_000 });
+    expect(claudeStatus({ status: "busy" }, [], null, NOW)).toEqual({ activity: "working" });
+    const shells = told(
+      { hook_event_name: "UserPromptSubmit", session_id: "c1" },
+      { hook_event_name: "Stop", session_id: "c1", background_tasks: [{ type: "shell", status: "running" }, { type: "shell", status: "running" }, { type: "shell", status: "completed" }] },
+    );
+    expect(claudeStatus({ status: "shell" }, [], null, NOW, shells)?.reason).toBe("2 shells in background");
+    // A turn an error ended: the hook names its kind, with the agent's words and when the limit lifts.
+    const failed = told(
+      { hook_event_name: "UserPromptSubmit", session_id: "c1" },
+      { hook_event_name: "StopFailure", session_id: "c1", error: "rate_limit", last_assistant_message: "You've hit your 5-hour limit · resets in 2 hours" },
+    );
+    expect(claudeStatus({ status: "idle", statusUpdatedAt: NOW - 58 * 60_000 }, [], null, NOW, failed)).toEqual({
+      activity: "stopped",
+      reason: "usage limit",
+      detail: "You've hit your 5-hour limit · resets in 2 hours",
+      resetsAt: NOW - 58 * 60_000 + 2 * 3_600_000,
+      since: NOW - 58 * 60_000,
+    });
+    // One that went on since (a prompt after the error) is no stop: the registry's idle is later.
+    expect(claudeStatus({ status: "idle", statusUpdatedAt: NOW - 60_000 }, [], null, NOW, failed)).toEqual({ activity: "idle", since: NOW - 60_000 });
+    // What it asks approval for, from the hook, where the registry says it waits.
+    const asked = told(
+      { hook_event_name: "UserPromptSubmit", session_id: "c1" },
+      { hook_event_name: "PermissionRequest", session_id: "c1", tool_name: "Bash", tool_input: { command: "rm -rf build", description: "Clean the build" } },
+    );
+    expect(claudeStatus({ status: "waiting", waitingFor: "permission prompt" }, [], null, NOW, asked)).toEqual({
+      activity: "waiting",
+      reason: "needs approval",
+      detail: "Bash · Clean the build · rm -rf build",
+    });
+    // A version that writes no status, with hooks: its turns are known all the same.
+    expect(claudeStatus({}, [], null, NOW, begun)).toEqual({ activity: "working", since: NOW - 59 * 60_000 });
   });
 });
 
@@ -131,7 +199,7 @@ describe("Codex", () => {
 
   test("its rollout says whether a turn runs, ended, or ended in an error", () => {
     expect(codexTurn([started])).toEqual({ activity: "working" });
-    expect(codexTurn([started, complete()])).toEqual({ activity: "idle", silent: false });
+    expect(codexTurn([started, complete()])).toEqual({ activity: "idle" });
     expect(codexTurn([started, complete({ last_agent_message: null, error: { message: "Selected model is at capacity.", codex_error_info: "server_overloaded" } })])).toEqual({
       activity: "stopped",
       reason: "at capacity",
@@ -163,7 +231,7 @@ describe("Codex", () => {
     ).toEqual({ activity: "idle", since: at });
   });
 
-  test("approval prompts and warnings, which it does not record, come from the screen", () => {
+  test("an approval prompt, which it does not record, is read off the screen in the middle of a turn, and marked so", () => {
     const approval = screen([
       "Would you like to run the following command?",
       "  $ rm -rf build",
@@ -174,37 +242,60 @@ describe("Codex", () => {
       activity: "waiting",
       reason: "needs approval",
       detail: "Would you like to run the following command? · $ rm -rf build",
+      fromScreen: true,
     });
-    const warned = screen(["⚠ Warning: Your account was flagged for potentially high-risk cyber activity"], 100);
-    expect(codexStatus([started], warned, NOW)).toEqual({ activity: "working", warning: "cyber flag" });
-    // The question alone, quoted in a reply, is no dialog.
-    expect(codexStatus([started, complete()], screen(["He asked: Would you like to run the following command?"]), NOW)).toEqual({
-      activity: "idle",
-    });
+    // With its hooks, the agent itself said it asked: the screen only shows the prompt is still up.
+    let hook: HookState | undefined;
+    for (const payload of [
+      { hook_event_name: "UserPromptSubmit", session_id: "x", model: "gpt-5.3-codex" },
+      { hook_event_name: "PermissionRequest", session_id: "x", tool_name: "Bash", tool_input: { command: "rm -rf build" } },
+    ]) {
+      hook = applyHook(hook, hookEvent("codex", payload)!, NOW - 5000);
+    }
+    expect(codexStatus([started], approval, NOW, hook)).toEqual({ activity: "waiting", reason: "needs approval", detail: "Bash · rm -rf build" });
+    // Answered, and the command runs on: no prompt on the screen, so it works, whatever was asked before.
+    expect(codexStatus([started], screen(["• Running rm -rf build"]), NOW, hook)).toEqual({ activity: "working" });
   });
 
-  test("a rollout that records no errors falls back on the screen for a turn that ended without a reply", () => {
+  test("the words of a prompt elsewhere on the screen are no prompt", () => {
+    // A working Codex showing a diff of this very file read as "needs approval" before.
+    const diff = screen(["+    question: /Would you like to run the following command/,", "+    choices: /Yes, proceed|Yes, just this once/,", "• Working (12s)"]);
+    expect(codexStatus([started], diff, NOW)).toEqual({ activity: "working" });
+    // The question quoted in a reply, and a turn that is over: idle, whatever the screen shows.
+    expect(codexStatus([started, complete()], screen(["He asked: Would you like to run the following command?"]), NOW)).toEqual({ activity: "idle" });
+    const stale = screen(["Would you like to run the following command?", "› 1. Yes, proceed (y)"]);
+    expect(codexStatus([started, complete()], stale, NOW)).toEqual({ activity: "idle" });
+    // A prompt scrolled up, with more printed under it since, is over.
+    const scrolled = screen(["Would you like to run the following command?", "› 1. Yes, proceed (y)", ...Array.from({ length: 6 }, (_, i) => `output ${i}`)]);
+    expect(codexStatus([started], scrolled, NOW)).toEqual({ activity: "working" });
+  });
+
+  test("its warnings, which it does not record: a line of its own at the bottom, not the words in a reply", () => {
+    const warned = screen(["⚠ Warning: Your account was flagged for potentially high-risk cyber activity"], 100);
+    expect(codexStatus([started], warned, NOW)).toEqual({ activity: "working", warning: "cyber flag" });
+    const quoted = screen(["• The docs say an account can be flagged for potentially high-risk cyber activity."], 100);
+    expect(codexStatus([started], quoted, NOW)).toEqual({ activity: "working" });
+  });
+
+  test("without a rollout, or with a turn that ended and said nothing, nothing is guessed from the screen", () => {
     const silent = [started, { type: "event_msg", payload: { type: "task_complete", last_agent_message: null } }];
-    expect(codexStatus(silent, screen(["■ You've hit your usage limit. Upgrade to Pro"]), NOW)).toEqual({
-      activity: "stopped",
-      reason: "usage limit",
-      detail: "■ You've hit your usage limit. Upgrade to Pro",
-    });
-    expect(codexStatus(silent, null, NOW)).toEqual({ activity: "idle" });
+    // Read as "stopped: usage limit" before, from words on the screen.
+    expect(codexStatus(silent, screen(["■ You've hit your usage limit. Upgrade to Pro"]), NOW)).toEqual({ activity: "idle" });
+    expect(codexStatus(null, screen(["• Working (3s)"], 100), NOW)).toBeNull();
+    // A session in which no turn has begun sits at its prompt: its rollout, read from its first line, says so.
+    expect(codexStatus([{ type: "session_meta", payload: { id: "x" } }], null, NOW)).toEqual({ activity: "idle" });
+    expect(codexStatus([{ type: "response_item", payload: {} }], null, NOW)).toBeNull();
   });
 });
 
-describe("the screen", () => {
-  test("only its bottom counts, so an error long scrolled up is not a stop", () => {
-    const lines = ["API Error: overloaded", ...Array.from({ length: 20 }, (_, i) => `line ${i}`)];
-    expect(screenSignals("claude", lines).stop).toBeUndefined();
-    expect(screenSignals("claude", lines.slice(-3).concat("API Error: overloaded")).stop?.reason).toBe("at capacity");
-  });
-
-  test("blank lines do not count towards the bottom", () => {
-    expect(screenSignals("codex", ["Selected model is at capacity.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "›"]).stop?.reason).toBe(
-      "at capacity",
+describe("a dialog on the screen", () => {
+  test("is a run of options at the bottom, one of them the agent's own choice, under its question", () => {
+    expect(dialogShown("claude", ["Do you want to proceed?", "❯ 1. Yes", "  2. No"])).toEqual({ reason: "needs you", detail: "Do you want to proceed?" });
+    expect(dialogShown("claude", ["● All done. Do you want to proceed?", "─".repeat(100), "❯ and then run the tests", "─".repeat(100)])).toBeUndefined();
+    expect(dialogShown("codex", ["Would you like to run the following command?", "  $ ls", "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)", "Press enter to confirm"])?.reason).toBe(
+      "needs approval",
     );
+    expect(dialogShown("codex", ["nothing here", "›"])).toBeUndefined();
   });
 });
 
@@ -216,8 +307,6 @@ describe("a shell in the background", () => {
     expect(claudeStatus({ status: "shell" }, [], footer("1 shell"), NOW)).toEqual({ activity: "working", reason: "a shell in background" });
     expect(claudeStatus({ status: "shell" }, [], footer("5 shells"), NOW)).toEqual({ activity: "working", reason: "5 shells in background" });
     expect(claudeStatus({ status: "shell" }, [], null, NOW)).toEqual({ activity: "working", reason: "a shell in background" });
-    // A version whose registry says only idle: the status line still tells.
-    expect(claudeStatus({ status: "idle" }, [], footer("2 shells"), NOW)?.reason).toBe("2 shells in background");
     expect(claudeStatus({ status: "idle" }, [], footer("? for shortcuts"), NOW)).toEqual({ activity: "idle" });
   });
 
@@ -347,6 +436,17 @@ describe("the model, and the latest reply", () => {
     expect(claudeModel([part("m1", { type: "text", text: "hi" }), synthetic])).toBe("claude-opus-5-5");
     expect(claudeModel([part("m1", { type: "text", text: "hi" }, { isSidechain: true })])).toBeUndefined();
     expect(codexModel([{ type: "turn_context", payload: { model: "gpt-5.5-codex" } }, { type: "event_msg", payload: {} }])).toBe("gpt-5.5-codex");
+  });
+
+  test("a /model command after its latest reply: the model that reply names is no longer known to be the one in use", () => {
+    const from = (model: string) => ({ type: "assistant", message: { role: "assistant", model, content: [{ type: "text", text: "ok" }] } });
+    const switched = user("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>");
+    const said = user("<local-command-stdout>Set model to `opus`</local-command-stdout>");
+    expect(claudeModelChanged([user("hi"), from("claude-sonnet-5-5")])).toBe(false);
+    expect(claudeModelChanged([user("hi"), from("claude-sonnet-5-5"), switched, said])).toBe(true);
+    // Once it has answered again, its reply says which model it is.
+    expect(claudeModelChanged([from("claude-sonnet-5-5"), switched, said, user("go on"), from("claude-opus-5-5")])).toBe(false);
+    expect(claudeModel([from("claude-sonnet-5-5"), switched, said, user("go on"), from("claude-opus-5-5")])).toBe("claude-opus-5-5");
   });
 
   test("Claude Code's reply: the text of its latest message, which is several lines sharing an id", () => {

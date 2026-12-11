@@ -125,6 +125,8 @@ function act(line: string): void {
     case "/busy":
       return event({ type: "task_started", turn_id: "t" });
     case "/approve":
+      // In the middle of a turn, as the real one's come; the rollout records the turn, not the prompt.
+      event({ type: "task_started", turn_id: "t" });
       show("Would you like to run the following command?");
       show("  $ rm -rf build");
       show("› 1. Yes, proceed (y)");

@@ -22,6 +22,8 @@ export interface Revival {
     /** The conversation it is on; unknown, it resumes the directory's latest. */
     conversation?: string;
     flags: string[];
+    /** The model its latest reply came from, when known: /model may have changed it since `flags`. */
+    model?: string;
     /** The agent's process, so a conversation found once is kept while it runs. */
     pid: number;
   };

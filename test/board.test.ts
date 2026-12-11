@@ -4,7 +4,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { AgentStatus, BoardTask, SessionView, TabView } from "../src/common/protocol.ts";
-import { boardName, stalledTasks, tasksOf } from "../src/common/board-terminals.ts";
+import { boardName, tasksInProgress, tasksOf } from "../src/common/board-terminals.ts";
 import { BoardError, nextVersion, parseBoard, stampTasks, versionOf, wouldUndo } from "../src/server/board.ts";
 import { boardStatus } from "../src/board-cli.ts";
 import {
@@ -15,7 +15,8 @@ import {
   layoutBoard,
   pickLayout,
 } from "../src/web/board-layout.ts";
-import { agentLive, clockTime, shortAge, taskLive } from "../src/web/board-live.ts";
+import { clockTime, shortAge } from "../src/common/words.ts";
+import { agentLive, taskLive } from "../src/web/board-live.ts";
 import { ago } from "../src/web/dom.ts";
 
 const NOW = 1_800_000_000_000;
@@ -352,8 +353,9 @@ test("a question for the person is part of what a task says, and the overview pu
     "  T3 Login page: Keep the old page for a release?",
     "",
     "In progress, but their terminal is not working (nothing will go on with them unless someone acts):",
-    "  T2 Refresh API: terminal s1: claude idle 13h",
+    // In the board's own order: what will not go on at all first.
     "  T4 Migration: terminal gone: closed",
+    "  T2 Refresh API: terminal s1: claude idle 13h",
     "",
     "Tasks:",
     "T1  done     Map the flow",
@@ -407,7 +409,7 @@ describe("what a board calls a terminal", () => {
 
   test("its tasks, and those in progress", () => {
     expect(tasksOf(board, "w1").map((task) => task.id)).toEqual(["T1", "T2", "T3"]);
-    expect(stalledTasks(board, "w1").map((task) => task.id)).toEqual(["T2"]);
-    expect(stalledTasks(board, "w2")).toEqual([]);
+    expect(tasksInProgress(board, "w1").map((task) => task.id)).toEqual(["T2"]);
+    expect(tasksInProgress(board, "w2")).toEqual([]);
   });
 });

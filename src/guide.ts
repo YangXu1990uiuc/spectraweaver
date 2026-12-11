@@ -107,6 +107,14 @@ Waking up
       ends with the job and wakes it, and puts the pid and the log's path in the task's
       note. A worker idle while its task is in progress, with nothing to wake it, is marked
       in ls ("T26 in progress ⚠"): find out why and set it going again.
+  What ls and board status say of a worker is what the worker's own program records.
+      Nothing is guessed from its screen. "unknown" means its record does not say: look
+      for yourself (read ID --reply, read ID). "idle 3h+" is at least three hours; "(read
+      off its screen)" is a dialog seen on its screen that its record does not report:
+      likely, not certain. "working 3h, in Bash 2h50m: …" is one tool call that has run
+      that long (only where the person installed the agents' hooks): a job, or a hang;
+      you know how long it should take. A model shown as "its last reply's; a /model
+      since" is not known until the next reply.
   A worker stopped by a usage limit may not go on by itself once the limit lifts.
       When ls says "lifted" (or wait --until lifted returns), send it "continue".
   After your context is cut, look before you act.

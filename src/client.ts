@@ -106,6 +106,7 @@ export async function serverCall<T>(
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
+  timeoutMs = 10_000,
 ): Promise<T | null> {
   const server = readServerState(paths);
   if (!server) return null;
@@ -119,7 +120,7 @@ export async function serverCall<T>(
     method,
     headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (response.status === 404 && (await response.clone().text()) === "not found") {
     throw new Error("the server predates this command; restart it with `spectraweaver down` and `spectraweaver up`");

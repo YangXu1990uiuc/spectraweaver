@@ -56,7 +56,7 @@ export function putBy(task: BoardTask, now: number): boolean {
   return task.status === "done" && task.updatedAt !== undefined && now - task.updatedAt > DONE_KEPT_MS;
 }
 
-/** The tasks in progress of a terminal whose agent has stopped working: nothing will go on with them. */
-export function stalledTasks(board: Board | undefined, sessionId: string): BoardTask[] {
+/** The tasks in progress a terminal is named for. */
+export function tasksInProgress(board: Board | undefined, sessionId: string): BoardTask[] {
   return tasksOf(board, sessionId).filter((task) => task.status === "wip");
 }

@@ -128,6 +128,38 @@ export function carriedFlags(agent: Agent, args: string[]): string[] {
   return kept;
 }
 
+/** Whether a `--model` value names the model `id`; undefined for a word that names no one model ("default", "opusplan"). */
+function namesModel(value: string, id: string): boolean | undefined {
+  const base = value.toLowerCase().replace(/\[.*\]$/, "");
+  const model = id.toLowerCase();
+  if (/\d/.test(base)) return model === base || model.startsWith(base) || base.startsWith(model);
+  if (["opus", "sonnet", "haiku", "fable", "mythos"].includes(base)) return model.includes(base);
+  return undefined;
+}
+
+/**
+ * The flags to resume with, when the conversation was last answered by another model than the
+ * command line named: /model changes it for the conversation, and resuming with the first
+ * flag put it back (a worker started on one model and switched to another came back from a
+ * reboot on the first). The flag is replaced only when it plainly names another model than
+ * `model`, the one the latest reply came from; one that names the same model in short ("opus"
+ * for claude-opus-5-5, "opus[1m]") stays as written, and so does a word that names no one model.
+ */
+export function flagsForModel(flags: string[], model: string | undefined): string[] {
+  if (!model) return flags;
+  const next = [...flags];
+  for (let i = 0; i < next.length; i++) {
+    const flag = next[i]!;
+    if (flag === "--model" || flag === "-m") {
+      if (i + 1 < next.length && namesModel(next[i + 1]!, model) === false) next[i + 1] = model;
+      i++;
+    } else if (flag.startsWith("--model=") && namesModel(flag.slice("--model=".length), model) === false) {
+      next[i] = `--model=${model}`;
+    }
+  }
+  return next;
+}
+
 export function shellQuote(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
 }

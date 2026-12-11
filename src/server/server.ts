@@ -28,6 +28,8 @@ import {
 } from "../common/protocol.ts";
 import { VERSION } from "../common/version.ts";
 import { ALARM_AFTER_TYPING_MS, alarmDue, alarmLine, boardAtRest, parseAlarm } from "./alarm.ts";
+import { applyHook, type HookState } from "./hooks.ts";
+import type { HookEvent } from "../common/hook-event.ts";
 import { Replay } from "./replay.ts";
 import indexPage from "../web/index.html";
 import {
@@ -41,7 +43,7 @@ import {
   setPassword,
   validatePassword,
 } from "./auth.ts";
-import { agentNamed, detectAgent, resumeCommand, shellQuote } from "./agents.ts";
+import { agentNamed, detectAgent, flagsForModel, resumeCommand, shellQuote } from "./agents.ts";
 import { BoardError, nextVersion, parseBoard, stampTasks, wouldUndo } from "./board.ts";
 import { type AgentDirs, agentDirs, Conversations } from "./conversations.ts";
 import { type Control, type CreateRequest, controlRoutes } from "./control-api.ts";
@@ -64,8 +66,6 @@ export interface ServerOptions {
   revivalEveryMs?: number;
   /** How often to look at what each terminal's coding agent is doing. */
   statusEveryMs?: number;
-  /** How long a program must print nothing to be taken as no longer working (tests shorten it). */
-  statusQuietMs?: number;
   /** How long a terminal nobody watches is still followed, and how many such at most (tests shorten them). */
   idleFanKeepMs?: number;
   idleFansMax?: number;
@@ -211,7 +211,9 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   const dirs = options.agentDirs ?? agentDirs();
   const conversations = new Conversations(dirs);
   const revivalDeps: RevivalDeps = { foreground: foregroundProcess, processCwd, conversations, dirs };
-  const statusReader = new AgentStatusReader(conversations, dirs, options.statusQuietMs);
+  const statusReader = new AgentStatusReader(conversations, dirs);
+  /** What each terminal's agent has said of itself through its hooks (hooks.ts). */
+  const hooks = new Map<string, HookState>();
 
   // Bun closes a socket whose backlog passes MAX_CLIENT_BACKLOG (closeOnBackpressureLimit); a send
   // it drops all the same (0) closes it too, so a browser never goes on with a gap in what it was sent.
@@ -248,6 +250,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
             sessions.clear();
             statuses.clear();
             prompts.clear();
+            hooks.clear();
             agentMissing.clear();
             for (const session of list) sessions.set(session.id, session);
             // Daemons older than the instance id are told apart by pid.
@@ -310,6 +313,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         meta.setRevival(event.session, undefined);
         statuses.delete(event.session);
         prompts.delete(event.session);
+        hooks.delete(event.session);
         broadcastSession(event.session);
         return;
       }
@@ -318,6 +322,8 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         fans.delete(event.session);
         statuses.delete(event.session);
         prompts.delete(event.session);
+        hooks.delete(event.session);
+        typedAt.delete(event.session);
         agentMissing.delete(event.session);
         meta.forget(event.session);
         for (const client of clients) client.data.subs.delete(event.session);
@@ -716,7 +722,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
         const file = id ? conversations.find(agent.name, id) : undefined;
         lost.agent = {
           name: agent.name,
-          command: resumeCommand(agent, id, revival.agent.flags),
+          command: resumeCommand(agent, id, flagsForModel(revival.agent.flags, revival.agent.model)),
           conversation: file ? conversations.label(file) : undefined,
         };
       }
@@ -736,7 +742,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       return;
     }
     const agent = revival.agent && agentNamed(revival.agent.name);
-    const cmd = revival.agent && agent ? resumeCommand(agent, revival.agent.conversation ?? null, revival.agent.flags) : undefined;
+    const cmd = revival.agent && agent ? resumeCommand(agent, revival.agent.conversation ?? null, flagsForModel(revival.agent.flags, revival.agent.model)) : undefined;
     restoring.add(lostId);
     broadcastLost();
     daemon.request(
@@ -817,6 +823,13 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           continue;
         }
         agentMissing.delete(session.id);
+        // The model it answers with now, for the day it is restored: unknown after a /model no
+        // reply has followed, and then the last one noted for this process stays.
+        if (revival.agent) {
+          const status = statuses.get(session.id);
+          const model = status?.model && !status.modelChanged ? status.model : previous?.agent?.pid === revival.agent.pid ? previous.agent.model : undefined;
+          if (model) revival.agent.model = model;
+        }
         meta.setRevival(session.id, revival);
         if (revival.agent) {
           if (revival.agent.conversation) claimed.add(revival.agent.conversation);
@@ -885,14 +898,19 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
             const screen = canRead
               ? await answeredWithin(daemon.call<ScreenText>({ op: "text", session: session.id, lines: STATUS_SCREEN_ROWS }), STATUS_SCREEN_WAIT_MS)
               : null;
-            status = statusReader.status(agent, running.pid, conversation, screen);
+            status = statusReader.status(agent, running.pid, conversation, screen, Date.now(), hooks.get(session.id));
+          } else if (running?.isShell) {
+            hooks.delete(session.id); // its shell is at the prompt: what an agent said through its hooks is over
           }
           // It may have gone, or exited (which clears its status), while the screen was read.
           if (!sessions.has(session.id) || sessions.get(session.id)!.exited) return;
           const previous = statuses.get(session.id);
           // How long it has been working, idle or stopped: from when the agent recorded it (which a
           // restart of this server does not lose), else from the first look that saw it so.
-          if (status) status.since ??= previous?.activity === status.activity ? previous.since : Date.now();
+          if (status && status.since === undefined) {
+            status.since = previous?.activity === status.activity ? previous.since : Date.now();
+            status.sinceSeen = true;
+          }
           const atPrompt = running ? running.isShell : undefined;
           const promptChanged = prompts.get(session.id) !== atPrompt;
           if (!promptChanged && JSON.stringify(status) === JSON.stringify(previous)) return;
@@ -1004,6 +1022,15 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       if (patch.alarm !== undefined) meta.setAlarm(id, patch.alarm === null ? undefined : parseAlarm(patch.alarm, Date.now(), options.alarmMinMs));
       broadcastSession(id);
       return view(session);
+    },
+    hook: (id, event) => {
+      if (!sessions.has(id)) return false;
+      const next = applyHook(hooks.get(id), event, Date.now());
+      if (next) hooks.set(id, next);
+      else hooks.delete(id);
+      // What a turn's events tell shows at once; a tool call's, many a minute, at the next look.
+      if (!["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(event.name)) void noteStatuses();
+      return true;
     },
     board: (name) => findTab(name) ?? null,
     setBoard: (name, input, lead, force) => {

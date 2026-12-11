@@ -9,9 +9,10 @@ import { readFileSync } from "node:fs";
 import { duration, elapsed, fail, flag, parseFlags } from "./cli-args.ts";
 import { daemonCall, serverCall } from "./client.ts";
 import { type Paths, resolvePaths } from "./common/paths.ts";
+import { needing, stalled } from "./common/attention.ts";
 import { putBy, tasksOf } from "./common/board-terminals.ts";
 import { type Board, type BoardTask, type SessionView, TASK_STATUSES, type TabView, type TaskStatus } from "./common/protocol.ts";
-import { agentText, askLines, markSeen, noteNewTab, stalledHere, stateOf, tabNamed } from "./control.ts";
+import { agentText, askLines, markSeen, noteNewTab, stateOf, tabNamed } from "./control.ts";
 import { versionOf } from "./server/board.ts";
 import type { BoardResult } from "./server/control-api.ts";
 
@@ -297,14 +298,16 @@ async function closeTerminalOf(paths: Paths, board: Board, taskId: string, termi
   }
 }
 
-/** The tasks in progress whose terminal is closed or no longer works on them. */
+/**
+ * The tasks in progress whose terminal is closed or no longer works on them, by the board's own
+ * rule and in its order (common/attention.ts): those that will not go on at all first, then the
+ * longest stopped.
+ */
 function stalledOn(tab: TabView, sessions: readonly SessionView[], now: number): BoardTask[] {
   const byId = new Map(sessions.map((session) => [session.id, session]));
-  return tab.board!.tasks.filter((task) => {
-    if (task.status !== "wip" || !task.session) return false;
-    const session = byId.get(task.session);
-    return !session || stalledHere(session, tab, now).length > 0;
-  });
+  return needing(tab.board, byId, now)
+    .filter(({ task, why }) => stalled(task, why))
+    .map(({ task }) => task);
 }
 
 /** How a reply ends, on one line: its last words, where a question to whoever reads it would be. */

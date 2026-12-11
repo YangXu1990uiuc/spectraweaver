@@ -25,7 +25,8 @@ import {
   type SessionView,
   type TabView,
 } from "./common/protocol.ts";
-import { boardName, questions, stalledTasks, tasksOf } from "./common/board-terminals.ts";
+import { attention, stalled } from "./common/attention.ts";
+import { boardName, questions, tasksInProgress, tasksOf } from "./common/board-terminals.ts";
 import { sameTask } from "./server/board.ts";
 
 interface Listing {
@@ -174,10 +175,17 @@ export function askLines(board: Board | undefined, tabName?: string): string[] {
   ];
 }
 
-/** The ids of the tasks in progress a terminal no longer works on: its agent idles, waits or stopped, or none runs. */
+/**
+ * The ids of the tasks in progress a terminal no longer works on: its agent stopped, waits at a
+ * dialog or has sat idle for a minute, or nothing runs in it. By the board's own rule
+ * (common/attention.ts), so what `ls` marks is what the board in the browser shows bright.
+ */
 export function stalledHere(session: SessionView, tab: TabView | undefined, now: number): string[] {
-  if (waitStates(session, now).has("working")) return [];
-  return stalledTasks(tab?.board, session.id).map((task) => task.id);
+  const board = tab?.board;
+  if (!board) return [];
+  return tasksOf(board, session.id)
+    .filter((task) => stalled(task, attention(task, board, session, now)))
+    .map((task) => task.id);
 }
 
 /** What `wait --until` takes: the ways a terminal stops working, and a limit that has lifted. */
@@ -398,7 +406,7 @@ export function stoppedWorking(
       continue;
     }
     busy.delete(id);
-    const tasks = stalledTasks(board, id).map((task) => task.id).join(", ");
+    const tasks = tasksInProgress(board, id).map((task) => task.id).join(", ");
     const state = !session ? "it closed" : session.agent ? agentText(session.agent, now) : stateOf(session);
     // An agent that stopped may have ended on a question: its last reply says.
     const look = session?.agent ? ` (what it last said: spectraweaver read ${id} --reply)` : "";
@@ -445,16 +453,28 @@ function taskChanges(
   return lines;
 }
 
-/** "claude/opus-5-5 working 6h50m: a shell in background", "… stopped 2h: usage limit, resets 22:30 (cyber flag)". */
+/**
+ * "claude/opus-5-5 working 6h50m: a shell in background", "… stopped 2h: usage limit, resets 22:30
+ * (cyber flag)". What is not the agent's own word says so: a time the server only watched is at
+ * least that long ("idle 3h+"), a state read off its screen is marked, a model a /model command
+ * may have changed since is said to be its last reply's. With hooks, the tool call it has been in
+ * for a minute or more ("in Bash 2h50m: Run the sweep · bun sweep.ts").
+ */
 export function agentText(agent: AgentStatus, now = Date.now()): string {
-  const model = agent.model ? `/${agent.model.replace(/^claude-/, "")}` : "";
-  // How long it has been doing it, from when the server first saw it so: a minute or more.
-  const age = agent.since !== undefined && now - agent.since >= 60_000 ? ` ${elapsed(now - agent.since)}` : "";
+  const model = agent.model ? `/${agent.model.replace(/^claude-/, "")}${agent.modelChanged ? " (its last reply's; a /model since)" : ""}` : "";
+  // How long it has been doing it: a minute or more.
+  const age = agent.since !== undefined && now - agent.since >= 60_000 ? ` ${elapsed(now - agent.since)}${agent.sinceSeen ? "+" : ""}` : "";
   const reason = agent.reason ? `: ${agent.reason}` : "";
+  const seen = agent.fromScreen ? " (read off its screen)" : "";
   const resets =
     agent.resetsAt === undefined ? "" : `, ${agent.resetsAt > now ? "resets" : "lifted"} ${localTime(agent.resetsAt, now)}`;
   const warning = agent.warning ? ` (${agent.warning})` : "";
-  return `${agent.name}${model} ${agent.activity}${age}${reason}${resets}${warning}`;
+  let tool = "";
+  if (agent.activity === "working") {
+    if (agent.tool && now - agent.tool.since >= 60_000) tool = `, in ${agent.tool.name} ${elapsed(now - agent.tool.since)}${agent.tool.what ? `: ${agent.tool.what}` : ""}`;
+    else if (!agent.tool && agent.toolAt !== undefined && now - agent.toolAt >= 5 * 60_000) tool = `, no tool call for ${elapsed(now - agent.toolAt)}`;
+  }
+  return `${agent.name}${model} ${agent.activity}${age}${reason}${seen}${resets}${warning}${tool}`;
 }
 
 /** "22:30" today, "2026-11-24 22:30" another day, in this machine's time. */

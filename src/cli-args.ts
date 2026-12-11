@@ -43,9 +43,11 @@ says so when the ID it is given is another tab's:
   spectraweaver ls [--json] [--tab NAME | --all]
                         list terminals, tab by tab under each tab's name (from a SpectraWeaver
                         terminal: only its own tab, unless --tab or --all): what each one's
-                        coding agent is doing (working, idle, waiting for an answer, or stopped
-                        and why), its model and its name; --json adds what a waiting agent's
-                        dialog asks, and when a usage limit lifts
+                        coding agent is doing (working, idle, waiting for an answer, stopped
+                        and why, or unknown where its own record does not say), its model and
+                        its name. "idle 3h+": at least that long; "(read off its screen)": not
+                        its own record; with hooks, the tool call it is in. --json adds what
+                        a waiting agent's dialog asks, and when a usage limit lifts
   spectraweaver new [--tab NAME] [--task ID] [--banner TEXT] [--size 160x48] [--cwd DIR] [--show]
                     [-- COMMAND...]
                         create a terminal (160x48 unless --size) and print its id; COMMAND is
@@ -121,6 +123,17 @@ Task boards (for an agent coordinating others; \`spectraweaver board --help\` ex
                         remove the board
   spectraweaver guide [lead | worker]
                         how to run a board well, for the coordinating agent and its workers
+
+What the agents are doing (ls, the board, wait) is what they record of themselves; nothing is
+guessed from a screen. With their hooks installed they say more, and say it as it happens:
+  spectraweaver hooks [status | install | uninstall | print] [claude | codex]
+                        have Claude Code and Codex tell SpectraWeaver of their turns, tool
+                        calls, approval prompts and model, by entries in their own
+                        configuration (~/.claude/settings.json, ~/.codex/hooks.json; the file
+                        as it was is kept beside it). For the person to run: it changes how
+                        every session of theirs starts, though the entries do nothing outside
+                        SpectraWeaver's terminals. Codex asks once, in /hooks, to trust them.
+                        print: the entries, to add by hand
 
 In the foreground (for debugging, or under a service manager):
   spectraweaver daemon    run the daemon in the foreground

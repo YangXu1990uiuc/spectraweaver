@@ -18,6 +18,7 @@ import type { SessionInfo } from "./common/protocol.ts";
 import { VERSION } from "./common/version.ts";
 import { BOARD_HELP, cmdBoard } from "./board-cli.ts";
 import { cmdGuide } from "./guide.ts";
+import { cmdHook, cmdHooks } from "./hook-cli.ts";
 import { cmdAlarm, cmdBanner, cmdClose, cmdList, cmdNew, cmdRead, cmdSend, cmdShowHide, cmdWait, cmdWhoami, noteOtherTab } from "./control.ts";
 
 const PORT_SEARCH = 100;
@@ -617,6 +618,12 @@ try {
       break;
     case "alarm":
       await cmdAlarm(args);
+      break;
+    case "hook":
+      await cmdHook(args);
+      break;
+    case "hooks":
+      cmdHooks(args, selfArgv([]));
       break;
     case "whoami":
       await cmdWhoami(args);

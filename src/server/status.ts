@@ -3,22 +3,31 @@
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
 // What the coding agent in a terminal is doing (AgentStatus): working, idle at its prompt,
-// waiting for an answer, or stopped by an error it will not get past on its own. The agents'
-// own files say it best, so they come first:
+// waiting for an answer, or stopped by an error it will not get past on its own. Only from what
+// the agent records of itself:
 //
-// - Claude Code writes `status` (busy, idle, waiting) and `waitingFor` into its session registry,
-//   <config>/sessions/<pid>.json, and ends a turn an API error stopped with an entry marked
-//   `isApiErrorMessage` (and an `error` type: rate_limit, overloaded, billing_error...) in its
-//   transcript.
+// - Claude Code writes `status` (busy, idle, waiting, shell) and `waitingFor` into its session
+//   registry, <config>/sessions/<pid>.json, and ends a turn an API error stopped with an entry
+//   marked `isApiErrorMessage` (and an `error` type: rate_limit, overloaded, billing_error...) in
+//   its transcript.
 // - Codex records each turn's start and end in its rollout; a turn an error ended carries the
 //   error and its kind (`codex_error_info`: usage_limit_exceeded, server_overloaded, cyber_policy...).
+// - Both run hooks, where the person installed them (`spectraweaver hooks install`, hooks.ts):
+//   events as they happen, which give what the files lack (since when a turn runs, the tool call
+//   it is in, its model, that Codex asked for approval).
 //
-// The screen fills the gaps: Codex does not record approval prompts or warnings, and older
-// versions of either agent record less. Text on the screen can be anything the agent printed,
-// so it is read only near the bottom and only in those gaps.
+// The screen is not a record: it shows whatever the agent printed, a reply that ends "Do you
+// want to proceed?" as much as a dialog that asks it. It used to overrule the files (an idle
+// agent read as waiting, a working one as asking for approval), and to stand in for them where
+// they were missing (printing in the last three seconds: working). Now it is read for one thing
+// the records cannot say: that a dialog is up, in the two cases where one can be and no record
+// tells (Codex's approval prompt in the middle of a turn; a dialog before the first prompt). The
+// dialog must sit at the bottom as the agent draws it, and the status says it was read off the
+// screen (`fromScreen`) unless a hook confirms it. Where nothing tells, the status is unknown.
 
 import { statSync } from "node:fs";
 import type { AgentActivity, AgentStatus, ScreenText } from "../common/protocol.ts";
+import { type HookState, runningTool } from "./hooks.ts";
 import type { Agent, AgentName } from "./agents.ts";
 import { type AgentDirs, type Conversations, type Line, tailLines } from "./conversations.ts";
 import { claudeRegistry } from "./revival.ts";
@@ -37,18 +46,14 @@ export interface Reply {
   at?: number;
 }
 
-/** A program quiet this long is not working, as far as its screen can tell. */
-const QUIET_MS = 3000;
-// The bottom of the screen, where an agent shows its latest message, prompt or dialog.
-const BOTTOM_LINES = 15;
+// The bottom of the screen, where an agent shows a dialog: so many lines are looked at, and the
+// dialog's options must end within the last few (its key hints and a status line may follow).
 const DIALOG_LINES = 30;
+const DIALOG_TAIL = 4;
 // Most transcript lines are small; tool results can be large, so a second, longer look.
 const TAIL_FIRST = 64 * 1024;
 const TAIL_MORE = 1024 * 1024;
 const DETAIL_MAX = 300;
-// Claude Code writes no transcript until the first message: a missing one is looked for again
-// after a while, not on every look (each search lists every conversation).
-const MISSING_RETRY_MS = 5000;
 // Transcripts no terminal has looked at for this long are dropped from memory.
 const UNUSED_MS = 60_000;
 // A reply can sit behind large tool results: a longer look at the transcript, then a longer one.
@@ -58,34 +63,38 @@ const REPLY_MAX = 64 * 1024;
 /** Reads agents' statuses, rereading a transcript only when it changed. */
 export class AgentStatusReader {
   private tails = new Map<string, { mtimeMs: number; size: number; lines: Line[]; usedAt: number }>();
-  private missing = new Map<string, number>();
   /** The model each conversation last showed, for a look whose tail of the transcript has none. */
   private models = new Map<string, string>();
 
   constructor(
     private readonly conversations: Conversations,
     private readonly dirs: AgentDirs,
-    /** How long a program must print nothing to be taken as no longer working (screen fallback). */
-    private readonly quietMs = QUIET_MS,
   ) {}
 
   /**
    * `conversation` is the conversation the agent is known to be on (Codex's rollout is found
-   * through it); `screen` is null when the daemon cannot show text.
+   * through it); `screen` is null when the daemon cannot show text; `hook` is what the terminal's
+   * agent has said through its hooks, if it runs any.
    */
-  status(agent: Agent, pid: number, conversation: string | undefined, screen: ScreenText | null, now = Date.now()): AgentStatus {
+  status(agent: Agent, pid: number, conversation: string | undefined, screen: ScreenText | null, now = Date.now(), hook?: HookState): AgentStatus {
     let status: Found | null;
     let model: string | undefined;
+    let changed = false;
     let id = conversation;
+    const said = (found: string | undefined) => (hook && hook.agent === agent.name && (!hook.conversation || !found || hook.conversation === found) ? hook : undefined);
+    let mine: HookState | undefined;
     if (agent.name === "claude") {
       const registry = claudeRegistry(pid, this.dirs);
       if (typeof registry?.sessionId === "string") id = registry.sessionId;
       const transcript = this.transcript("claude", id);
-      status = claudeStatus(registry, transcript, screen, now, this.quietMs);
+      mine = said(id);
+      status = claudeStatus(registry, transcript, screen, now, mine);
       model = transcript ? claudeModel(transcript) : undefined;
+      changed = transcript ? claudeModelChanged(transcript) : false;
     } else {
       const rollout = this.transcript("codex", id);
-      status = codexStatus(rollout, screen, now, this.quietMs);
+      mine = said(id);
+      status = codexStatus(rollout, screen, now, mine);
       model = rollout ? codexModel(rollout) : undefined;
     }
     if (id) {
@@ -94,7 +103,20 @@ export class AgentStatusReader {
       else model = this.models.get(key);
     }
     if (this.models.size > 1000) this.models.clear();
-    return { name: agent.name, ...(status ?? { activity: "unknown" }), ...(model ? { model } : {}) };
+    const found: AgentStatus = { name: agent.name, ...(status ?? { activity: "unknown" }) };
+    // The model it is set to, where a hook said (a switch, a start); else the one its latest reply
+    // came from, which a /model since may have changed.
+    if (mine?.model) found.model = mine.model;
+    else if (model) {
+      found.model = model;
+      if (changed) found.modelChanged = true;
+    }
+    if (mine) {
+      const tool = found.activity === "working" ? runningTool(mine) : undefined;
+      if (tool) found.tool = { name: tool.name, since: tool.since, ...(tool.what ? { what: tool.what } : {}) };
+      if (mine.toolAt !== undefined) found.toolAt = mine.toolAt;
+    }
+    return found;
   }
 
   /**
@@ -120,14 +142,10 @@ export class AgentStatusReader {
     if (!id) return null;
     const now = Date.now();
     for (const [path, tail] of this.tails) if (now - tail.usedAt > UNUSED_MS) this.tails.delete(path);
-    const key = `${agent}:${id}`;
-    if (now - (this.missing.get(key) ?? 0) < MISSING_RETRY_MS) return null;
+    // A conversation with no file yet (Claude Code writes none until the first message) is looked
+    // for again as `find` sees fit: not on every look, as each search lists every conversation.
     const file = this.conversations.find(agent, id);
-    if (!file) {
-      this.missing.set(key, now);
-      return null;
-    }
-    this.missing.delete(key);
+    if (!file) return null;
     try {
       const { mtimeMs, size } = statSync(file.path);
       const cached = this.tails.get(file.path);
@@ -156,34 +174,67 @@ export function claudeStatus(
   transcript: Line[] | null,
   screen: ScreenText | null,
   now: number,
-  quietMs = QUIET_MS,
+  hook?: HookState,
 ): Found | null {
   const status = registry?.status;
   const warning = transcript ? claudeWarning(transcript) : undefined;
-  // No time for a turn at work: Claude Code writes that one again while the turn goes on.
-  if (status === "busy") return withWarning({ activity: "working" }, warning);
+  // A turn at work: Claude Code writes that status again while the turn goes on, so only its hook
+  // (a prompt submitted) says since when.
+  if (status === "busy") {
+    const begun = hook?.turn?.activity === "working" && hook.turn.since <= now ? hook.turn.since : undefined;
+    return withWarning(begun === undefined ? { activity: "working" } : { activity: "working", since: begun }, warning);
+  }
   // Since when its turn has been over (idle, waiting, a shell in the background), as it recorded.
   const at = typeof registry?.statusUpdatedAt === "number" && registry.statusUpdatedAt <= now ? registry.statusUpdatedAt : undefined;
   const since = <T extends Found>(found: T): T => (at === undefined ? found : { ...found, since: at });
   // Its turn is over but a shell it started in the background still runs; it carries on by itself
-  // when that ends, so it is not done: working, as far as anyone watching it is concerned.
-  const shells = screen ? backgroundShells(screen.lines) : 0;
-  if (status === "shell" || (status === "idle" && shells > 0)) {
+  // when that ends, so it is not done: working, as far as anyone watching it is concerned. How
+  // many, for the words only: as its hook counted them, else as its status line shows.
+  if (status === "shell") {
+    const shells = hook?.shells || (screen ? backgroundShells(screen.lines) : 0);
     return since(withWarning({ activity: "working", reason: shells > 1 ? `${shells} shells in background` : "a shell in background" }, warning));
   }
-  const asks = screen ? dialogText("claude", screen.lines) : undefined;
-  if (status === "waiting") return since(withDetail({ activity: "waiting", reason: waitingLabel(registry?.waitingFor) }, asks));
-  const dialog = screen ? screenSignals("claude", screen.lines).waiting : undefined;
-  if (dialog) return withDetail({ activity: "waiting", reason: dialog }, asks);
-  const stop = transcript ? claudeStop(transcript, now) : null;
+  const shown = screen ? dialogShown("claude", screen.lines) : undefined;
+  if (status === "waiting") {
+    // What it asks: the tool call its hook named, where it asked for approval; else its dialog's words.
+    const asked = hook?.asked ? [hook.asked.tool, hook.asked.what].filter(Boolean).join(" · ") : undefined;
+    return since(withDetail({ activity: "waiting", reason: waitingLabel(registry?.waitingFor) }, asked ?? (screen ? dialogText("claude", screen.lines) : undefined)));
+  }
+  // A dialog shown before its first prompt (whether to trust the folder), which its registry does
+  // not report. Only while the conversation has no file yet: nothing it said can be on the
+  // screen then, only what it draws itself. Read off the screen, and marked so.
+  if (transcript === null && shown) return { activity: "waiting", reason: shown.reason, ...(shown.detail ? { detail: shown.detail } : {}), fromScreen: true };
+  // An error that ended the turn: its hook names the kind; else the transcript's last entry does.
+  const failed = hook?.turn?.activity === "stopped" && (at === undefined || hook.turn.since >= at - STOP_HOOK_SLACK_MS) ? hook.turn : undefined;
+  const stop = failed ? hookStop(failed, now) : transcript ? claudeStop(transcript, now) : null;
   if (stop) return status === "idle" ? since({ activity: "stopped", ...stop }) : { activity: "stopped", ...stop };
   // Some versions classify a turn's ending themselves.
   if (registry?.tempo === "blocked" && typeof registry.needs === "string") {
     return { activity: "stopped", reason: short(registry.needs), detail: text(registry.detail) };
   }
   if (status === "idle") return since(withWarning({ activity: "idle" }, warning));
-  // Versions that write no status.
-  return screenStatus("claude", screen, now, quietMs);
+  // A version that writes no status, or a registry not written yet: its hooks, if it runs them.
+  return hookTurn(hook, now);
+}
+
+/** A stop's hook comes as the turn ends, the registry's time a moment before or after it. */
+const STOP_HOOK_SLACK_MS = 10_000;
+
+/** The stop a StopFailure hook told of: the kind of error, the agent's words, when a limit lifts. */
+function hookStop(turn: NonNullable<HookState["turn"]>, now: number): Stop {
+  const message = turn.message ?? "";
+  const stop: Stop = { reason: claudeErrorReason(turn.error ?? "", message), detail: message || undefined };
+  const resetsAt = message ? limitResets(message, Math.min(turn.since, now)) : undefined;
+  if (resetsAt !== undefined) stop.resetsAt = resetsAt;
+  return stop;
+}
+
+/** Where its turn stands by its hooks alone, where its files say nothing; null without hooks. */
+function hookTurn(hook: HookState | undefined, now: number): Found | null {
+  const turn = hook?.turn;
+  if (!turn || turn.since > now) return null;
+  if (turn.activity === "stopped") return { activity: "stopped", ...hookStop(turn, now), since: turn.since };
+  return { activity: turn.activity, since: turn.since };
 }
 
 function waitingLabel(waitingFor: unknown): string {
@@ -274,28 +325,40 @@ interface CodexTurn {
   reason?: string;
   detail?: string;
   resetsAt?: number;
-  /** The turn ended without a reply and without saying why (versions that record no errors). */
-  silent?: boolean;
   /** When the turn began or ended, if the rollout says. */
   at?: number;
 }
 
-export function codexStatus(rollout: Line[] | null, screen: ScreenText | null, now: number, quietMs = QUIET_MS): Found | null {
-  const signals = screen ? screenSignals("codex", screen.lines) : {};
-  // Approval prompts come up in the middle of a turn and are not recorded.
-  if (signals.waiting) return withDetail({ activity: "waiting", reason: signals.waiting }, dialogText("codex", screen!.lines));
+export function codexStatus(rollout: Line[] | null, screen: ScreenText | null, now: number, hook?: HookState): Found | null {
   const turn = rollout ? codexTurn(rollout, now) : null;
-  const warning = signals.warning;
+  if (!turn) {
+    // No turn in its rollout. Read from its first line (the session's own entry), that is a
+    // session in which none has begun: it sits at its prompt. Read from further on (the tail of a
+    // long one), it says nothing, and only its hooks may.
+    const whole = rollout?.some((line) => line.type === "session_meta") ?? false;
+    return hookTurn(hook, now) ?? (whole ? withWarning({ activity: "idle" }, screen ? screenWarning(screen.lines) : undefined) : null);
+  }
   // Since when, as the rollout recorded the turn's beginning or end.
-  const since = (found: Found): Found => (turn?.at === undefined || turn.at > now ? found : { ...found, since: turn.at });
-  if (turn?.activity === "working") return since(withWarning({ activity: "working" }, warning));
-  if (turn?.activity === "stopped") {
+  const since = (found: Found): Found => (turn.at === undefined || turn.at > now ? found : { ...found, since: turn.at });
+  if (turn.activity === "working") {
+    // An approval prompt comes up in the middle of a turn, and the rollout does not record it.
+    // Its hook says one was asked for; whether it is still up (not answered yet, the command not
+    // running by now) only the screen shows. Without the hook the screen alone says so, and the
+    // status is marked as read off it.
+    const shown = screen ? dialogShown("codex", screen.lines) : undefined;
+    if (shown) {
+      const asked = hook?.asked ? [hook.asked.tool, hook.asked.what].filter(Boolean).join(" · ") : undefined;
+      return since(withDetail({ activity: "waiting", reason: shown.reason, ...(hook?.asked ? {} : { fromScreen: true as const }) }, asked ?? shown.detail));
+    }
+    return since(withWarning({ activity: "working" }, screen ? screenWarning(screen.lines) : undefined));
+  }
+  if (turn.activity === "stopped") {
     const stop: Found = { activity: "stopped", reason: turn.reason, detail: turn.detail };
     if (turn.resetsAt !== undefined) stop.resetsAt = turn.resetsAt;
     return since(stop);
   }
-  if (turn?.activity === "idle" && !turn.silent) return since(withWarning({ activity: "idle", reason: turn.reason }, warning));
-  return screenStatus("codex", screen, now, quietMs) ?? (turn ? { activity: turn.activity } : null);
+  // Its warnings stay on the screen once the turn is over, and say something of the account, not of the turn.
+  return since(withWarning(turn.reason ? { activity: "idle", reason: turn.reason } : { activity: "idle" }, screen ? screenWarning(screen.lines) : undefined));
 }
 
 /** Where the last turn in a rollout stands; `now` stands in for when an error was written, if not recorded. */
@@ -313,7 +376,7 @@ export function codexTurn(rollout: Line[], now = Date.now()): CodexTurn | null {
       case "task_complete":
       case "turn_complete":
         if (payload.error) return timed({ activity: "stopped", ...codexError(payload.error, at ?? now) });
-        return timed({ activity: "idle", silent: !("error" in payload) && payload.last_agent_message == null });
+        return timed({ activity: "idle" });
       case "turn_aborted":
         if (payload.error) return timed({ activity: "stopped", ...codexError(payload.error, at ?? now) });
         if (payload.reason === "budget_limited") return timed({ activity: "stopped", reason: "budget limit" });
@@ -361,6 +424,53 @@ function codexError(error: unknown, at: number): Stop {
 
 // ---- the screen -------------------------------------------------------------------------
 
+// A dialog: its question above its options, one of which is a choice the agent offers.
+const DIALOGS: Record<AgentName, { question: RegExp; choices: RegExp; reason: string }> = {
+  codex: {
+    question:
+      /Would you like to (run the following command|make the following edits|grant these permissions|send input to)|Do you want to approve network access/,
+    choices: /Yes, proceed|Yes, just this once|No, and tell Codex/,
+    reason: "needs approval",
+  },
+  // Claude Code's dialogs end with this footer; its registry misses those shown before its prompt
+  // starts (whether to trust a folder, for one).
+  claude: {
+    question: /Do you want to (proceed|make this edit|create|allow|run)|Is this a project you created or one you trust|Enter to confirm · Esc to (cancel|exit)/,
+    choices: /\b1\. Yes\b|^[❯›]\s*(Yes|No)\b/,
+    reason: "needs you",
+  },
+};
+
+/**
+ * The dialog at the bottom of the screen, if the agent shows one: a run of option lines that ends
+ * within the last few lines (key hints and a status line may follow it), one of them a choice the
+ * agent offers, under its question. The words of a dialog elsewhere on the screen (in a reply, in
+ * a diff of this very file) are no dialog: they were, when the question and a choice anywhere in
+ * the last thirty lines counted.
+ */
+export function dialogShown(agent: AgentName, lines: string[]): { reason: string; detail?: string } | undefined {
+  const near = lines
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-DIALOG_LINES);
+  let first = -1;
+  let last = -1;
+  for (let i = near.length - 1; i >= 0; i--) {
+    if (OPTION.test(near[i]!)) {
+      if (last < 0) last = i;
+      first = i;
+    } else if (first >= 0) break;
+  }
+  if (first < 0 || near.length - 1 - last > DIALOG_TAIL) return undefined;
+  const dialog = DIALOGS[agent];
+  if (!near.slice(first, last + 1).some((line) => dialog.choices.test(line))) return undefined;
+  // The question is above the options; a dialog's own footer may hold it, below them.
+  if (!near.slice(0, first).some((line) => dialog.question.test(line)) && !near.slice(last + 1).some((line) => dialog.question.test(line))) return undefined;
+  const detail = dialogText(agent, lines);
+  return detail ? { reason: dialog.reason, detail } : { reason: dialog.reason };
+}
+
+// Errors in an agent's own words (the message of an API error, of a failed turn): what kind each is.
 const STOPS: Array<[RegExp, string]> = [
   [/high-risk cyber activity|safeguards flagged|limited access to this content for safety|violates? .{0,20}usage policy/i, "safety block"],
   [/usage limit|hit your (?:[\w-]+ ){0,2}limit|out of (usage )?credits|spend (cap|limit)|quota exceeded/i, "usage limit"],
@@ -372,71 +482,24 @@ const STOPS: Array<[RegExp, string]> = [
   [/^\W{0,4}API Error\b/, "API error"],
 ];
 
-const WARNINGS: Array<[RegExp, string]> = [[/flagged for potentially high-risk cyber activity/i, "cyber flag"]];
-
-// A dialog needs its question and its choices on the screen together.
-const DIALOGS: Record<AgentName, { question: RegExp; choices: RegExp; reason: string }> = {
-  codex: {
-    question:
-      /Would you like to (run the following command|make the following edits|grant these permissions|send input to)|Do you want to approve network access/,
-    choices: /Yes, proceed|Yes, just this once|No, and tell Codex/,
-    reason: "needs approval",
-  },
-  // Claude Code's dialogs end with this footer; its registry misses those shown before its prompt
-  // starts (whether to trust a folder, for one).
-  claude: {
-    question: /Do you want to (proceed|make this edit|create|allow|run)|Enter to confirm · Esc to (cancel|exit)/,
-    choices: /\b1\. Yes\b|❯ |Enter to confirm/,
-    reason: "needs you",
-  },
-};
-
-interface ScreenSignals {
-  waiting?: string;
-  stop?: Stop;
-  warning?: string;
-}
-
-/** What the bottom of the screen shows: a dialog, an error, a warning. */
-export function screenSignals(agent: AgentName, lines: string[]): ScreenSignals {
-  const shown = lines.map((line) => line.trim()).filter(Boolean);
-  const bottom = shown.slice(-BOTTOM_LINES);
-  const signals: ScreenSignals = {};
-  const dialog = DIALOGS[agent];
-  const near = shown.slice(-DIALOG_LINES);
-  if (near.some((line) => dialog.question.test(line)) && near.some((line) => dialog.choices.test(line))) {
-    signals.waiting = dialog.reason;
-  }
-  for (let i = bottom.length - 1; i >= 0 && !signals.stop; i--) {
-    const stop = screenStop(bottom[i]!);
-    if (stop) signals.stop = stop;
-  }
-  for (const line of bottom) {
-    for (const [pattern, warning] of WARNINGS) if (pattern.test(line)) signals.warning = warning;
-  }
-  return signals;
-}
-
+/** The kind of error an agent's message tells of. */
 function screenStop(line: string): Stop | null {
   for (const [pattern, reason] of STOPS) if (pattern.test(line)) return { reason, detail: detail(line) };
   return null;
 }
 
-/** What the screen alone tells: a program printing is working; a quiet one shows why it stopped. */
-function screenStatus(agent: AgentName, screen: ScreenText | null, now: number, quietMs: number): Found | null {
-  if (!screen) return null;
-  const signals = screenSignals(agent, screen.lines);
-  if (signals.waiting) return withDetail({ activity: "waiting", reason: signals.waiting }, dialogText(agent, screen.lines));
-  const quiet = screen.lastOutputAt === null || now - screen.lastOutputAt >= quietMs;
-  if (!quiet) return withWarning({ activity: "working" }, signals.warning);
-  if (signals.stop) {
-    const stop: Found = { activity: "stopped", ...signals.stop };
-    // Printed when the program last printed anything, near enough.
-    const resetsAt = signals.stop.detail ? limitResets(signals.stop.detail, screen.lastOutputAt ?? now) : undefined;
-    if (resetsAt !== undefined) stop.resetsAt = resetsAt;
-    return stop;
-  }
-  return withWarning({ activity: "idle" }, signals.warning);
+// Codex prints its warnings and does not record them: a line of its own at the bottom, as it
+// draws one ("⚠ Warning: …"), not the same words inside a reply.
+const WARNINGS: Array<[RegExp, string]> = [[/^\W{0,3}Warning:.*flagged for potentially high-risk cyber activity/i, "cyber flag"]];
+const WARNING_LINES = 15;
+
+function screenWarning(lines: string[]): string | undefined {
+  const bottom = lines
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-WARNING_LINES);
+  for (const line of bottom) for (const [pattern, warning] of WARNINGS) if (pattern.test(line)) return warning;
+  return undefined;
 }
 
 // ---- helpers ----------------------------------------------------------------------------
@@ -644,6 +707,27 @@ export function claudeModel(transcript: Line[]): string | undefined {
     if (typeof model === "string" && model && !model.startsWith("<")) return model;
   }
   return undefined;
+}
+
+/**
+ * Whether a /model command came after Claude Code's latest reply: the model that reply names is
+ * then no longer known to be the one in use, and nothing says which is until the next reply.
+ * Claude Code records a command typed as a user entry naming it (`<command-name>/model</command-name>`).
+ */
+export function claudeModelChanged(transcript: Line[]): boolean {
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const line = transcript[i]!;
+    if (line.isSidechain === true) continue;
+    if (line.type === "assistant") {
+      const model = (line.message as Line | undefined)?.model;
+      if (typeof model === "string" && model && !model.startsWith("<")) return false;
+    }
+    if (line.type !== "user") continue;
+    const content = (line.message as Line | undefined)?.content;
+    const said = typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => String((part as Line)?.text ?? "")).join(" ") : "";
+    if (said.includes("<command-name>/model</command-name>")) return true;
+  }
+  return false;
 }
 
 /** The model of Codex's latest turn, from the context it records for each. */

@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
-// What a board's task shows of the terminal working on it (DESIGN.md §8.7). The colour of a
-// card is what the coordinating agent says; this is what SpectraWeaver sees for itself. Red and
-// amber are alarms, as on the terminal's own window; the rest is information on the card.
+// What a window's badge and a board's card say of a terminal (DESIGN.md §8.7): its agent's state
+// in a few words. Whether a task needs someone, and why, is decided in common/attention.ts.
 
 import type { AgentStatus, BoardTask, SessionView } from "../common/protocol.ts";
+import { clockTime, shortAge, toolWords } from "../common/words.ts";
 
-export type LiveKind = "working" | "idle" | "waiting" | "stopped";
+export type LiveKind = "working" | "idle" | "waiting" | "stopped" | "unknown";
 
 export interface TaskLive {
   /** The terminal, by its id: on a board it is named by its tasks, so a banner says nothing more. */
@@ -20,24 +20,6 @@ export interface TaskLive {
   alarm: "red" | "amber" | null;
   /** More, for the tooltip: the agent's own words. */
   detail?: string;
-}
-
-/** A time to come, briefly in the viewer's own way: "22:30" today, "Sat 09:00" another day. */
-export function clockTime(at: number, now: number): string {
-  const when = new Date(at);
-  const time = when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return when.toDateString() === new Date(now).toDateString()
-    ? time
-    : `${when.toLocaleDateString([], { weekday: "short" })} ${time}`;
-}
-
-/** How long ago, briefly: "now", "12m", "3h", "2d". */
-export function shortAge(ms: number): string {
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
 /**
@@ -71,7 +53,8 @@ export function taskLive(task: BoardTask, session: SessionView | undefined, now:
 
 /**
  * An agent's state in a few words, as every badge shows it (windows, the board), with how
- * long it has been idle unless `age` is false.
+ * long it has been idle, and what its tool call is, unless `age` is false. What was only read off
+ * its screen says so, and a time the server only watched ("idle 3h+") is at least that long.
  */
 export function agentLive(terminal: string, agent: AgentStatus, now: number, age = true): TaskLive {
   const detail = agent.detail;
@@ -83,12 +66,16 @@ export function agentLive(terminal: string, agent: AgentStatus, now: number, age
     return { terminal, text: `⚠ ${why}${when}`, kind: "stopped", alarm: "red", detail };
   }
   if (agent.activity === "waiting") {
-    return { terminal, text: agent.reason ?? "needs you", kind: "waiting", alarm: "amber", detail };
+    return { terminal, text: `${agent.reason ?? "needs you"}${agent.fromScreen ? " (screen)" : ""}`, kind: "waiting", alarm: "amber", detail };
   }
-  if (agent.activity === "working") return { terminal, text: "working", kind: "working", alarm: null, detail };
+  if (agent.activity === "working") {
+    const tool = age ? toolWords(agent, now) : "";
+    return { terminal, text: tool ? `working · ${tool}` : "working", kind: "working", alarm: null, detail: detail ?? agent.tool?.what };
+  }
   if (agent.activity === "idle") {
-    const idle = age && agent.since !== undefined && now - agent.since >= 60_000 ? ` ${shortAge(now - agent.since)}` : "";
+    const idle = age && agent.since !== undefined && now - agent.since >= 60_000 ? ` ${shortAge(now - agent.since)}${agent.sinceSeen ? "+" : ""}` : "";
     return { terminal, text: `idle${idle}`, kind: "idle", alarm: null, detail };
   }
-  return { terminal, text: agent.name, kind: "idle", alarm: null, detail };
+  // Its own record does not say, and nothing is made up: unknown, and shown unlike any state that is known.
+  return { terminal, text: "state unknown", kind: "unknown", alarm: null, detail };
 }

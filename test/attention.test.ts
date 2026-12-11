@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { DONE_KEPT_MS, putBy, questions } from "../src/common/board-terminals.ts";
 import type { AgentStatus, Board, BoardTask, SessionView } from "../src/common/protocol.ts";
-import { attention, boardAlarms, needing } from "../src/web/board-attention.ts";
+import { attention, boardAlarms, needing, stalled } from "../src/common/attention.ts";
 
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
@@ -31,6 +31,30 @@ test("a task in progress whose worker sits idle needs someone; one at work, to d
   expect(why(task({ id: "T1", status: "todo", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - 3 * HOUR }) }))).toBeNull();
   expect(why(task({ id: "T1", status: "done", session: "a" }), terminal("a", { agent: agent("stopped", { reason: "usage limit" }) }))).toBeNull();
   expect(why(task({ id: "T1", status: "todo" }))).toBeNull();
+});
+
+test("what is not the agent's own word says so, and what is not known is not made a state", () => {
+  // A time the server only watched: at least that long.
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - 3 * HOUR, sinceSeen: true }) }))?.label).toBe("idle 3h+");
+  // A dialog read off its screen, where its record says nothing.
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("waiting", { reason: "needs approval", fromScreen: true }) }))).toMatchObject({ tone: "amber", label: "needs approval (screen)" });
+  // Unknown is neither at work nor stopped: no alarm is raised on a guess; the card says "state unknown".
+  expect(why(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("unknown") }))).toBeNull();
+});
+
+test("a stall is a task in progress held up by its terminal, which ls marks and board status lists first", () => {
+  const held = (t: BoardTask, session?: SessionView) => stalled(t, why(t, session));
+  expect(held(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - HOUR }) }))).toBe(true);
+  expect(held(task({ id: "T1", session: "gone" }))).toBe(true);
+  expect(held(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("waiting", { reason: "needs approval" }) }))).toBe(true);
+  // Idle for a moment, at work, or its state unknown: not held up, as far as anyone can tell.
+  expect(held(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("idle", { since: NOW - 5000 }) }))).toBe(false);
+  expect(held(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("working") }))).toBe(false);
+  expect(held(task({ id: "T1", session: "a" }), terminal("a", { agent: agent("unknown") }))).toBe(false);
+  // What was said on the task (a question, blocked) and housekeeping are not the terminal's doing.
+  expect(held(task({ id: "T1", session: "a", ask: "which?", askBy: "a" }), terminal("a", { agent: agent("working") }))).toBe(false);
+  expect(held(task({ id: "T1", status: "blocked", session: "a" }), terminal("a", { agent: agent("working") }))).toBe(false);
+  expect(held(task({ id: "T1" }))).toBe(false);
 });
 
 test("what will not go on at all is red: a terminal closed or with nothing running, an agent stopped by an error", () => {

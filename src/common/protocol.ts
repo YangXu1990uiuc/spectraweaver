@@ -148,8 +148,8 @@ export interface Alarm {
 /**
  * What a coding agent is doing: working on a turn, idle at its prompt, waiting for someone to
  * answer it (a permission prompt, a question), or stopped by an error it will not get past on
- * its own (the model at capacity, a usage limit, a safety block). Unknown when neither the
- * agent's files nor its screen tell.
+ * its own (the model at capacity, a usage limit, a safety block). Unknown when the agent's own
+ * record of itself (its files, its hooks) does not say: nothing is made up from its screen.
  */
 export type AgentActivity = "working" | "idle" | "waiting" | "stopped" | "unknown";
 
@@ -163,10 +163,24 @@ export interface AgentStatus {
   detail?: string;
   /** Something wrong it works on despite ("cyber flag": rerouted to another model); shown like a stop. */
   warning?: string;
-  /** Since when it has been doing this (ms since the epoch): as the agent recorded it, else as far as the server has watched. */
+  /** Since when it has been doing this (ms since the epoch): as the agent recorded it, else as far as the server has watched (`sinceSeen`). */
   since?: number;
-  /** The model its latest reply came from ("claude-opus-5-5"), as the agent records it. */
+  /** `since` is when the server first saw it so, not when it began: it has been so at least that long. */
+  sinceSeen?: true;
+  /**
+   * The state was read off its screen, where the agent's own record says nothing (an approval
+   * prompt of a Codex without hooks, a dialog before the first prompt). Text on a screen can be
+   * anything the agent printed: shown as such, and neither alarms nor waits rely on it.
+   */
+  fromScreen?: true;
+  /** The model its latest reply came from ("claude-opus-5-5"), as the agent records it; with hooks, the model it is set to. */
   model?: string;
+  /** A /model command came after the reply `model` is of, and no reply since: the next may come from another model. */
+  modelChanged?: true;
+  /** The tool call it is in, from its hooks: which tool, since when, and what it runs in a few words. */
+  tool?: { name: string; since: number; what?: string };
+  /** When a tool call of its last ended, from its hooks (ms since the epoch). */
+  toolAt?: number;
   /** When the limit that stopped it lifts (ms since the epoch), when the agent said. */
   resetsAt?: number;
 }
