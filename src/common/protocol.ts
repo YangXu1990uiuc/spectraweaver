@@ -103,6 +103,8 @@ export type DaemonMessage = DaemonResponse | { t: "evt"; ev: DaemonEvent };
 export interface HelloResult {
   protocol: number;
   version: string;
+  /** The version with the commit the daemon runs from ("0.1.0+184d712", build.ts); older daemons send none. */
+  build?: string;
   pid: number;
   /** Requests added since protocol 1's first set that this daemon answers ("resize", "text"); older daemons send none. */
   features?: string[];

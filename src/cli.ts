@@ -15,7 +15,7 @@ import { ensurePrivateDir, expandHome, hostKey, type Paths, requireSocket, resol
 import { asksForHelp, fail, FIRST_PORT, flag, noArguments, parseFlags, USAGE } from "./cli-args.ts";
 import { daemonCall, daemonHello, isAlive, readServerState, type ServerState, serverUrl } from "./client.ts";
 import type { SessionInfo } from "./common/protocol.ts";
-import { VERSION } from "./common/version.ts";
+import { behindNote, BUILD, daemonCode, serverCode } from "./common/build.ts";
 import { BOARD_HELP, cmdBoard } from "./board-cli.ts";
 import { cmdGuide } from "./guide.ts";
 import { cmdHook, cmdHooks } from "./hook-cli.ts";
@@ -322,15 +322,26 @@ async function cmdDown(args: string[]): Promise<void> {
 async function cmdStatus(): Promise<void> {
   const paths = resolvePaths();
   const hello = await daemonHello(paths);
+  const notes: string[] = [];
   if (hello) {
     const list = await daemonCall<SessionInfo[]>(paths, { op: "list" });
-    console.log(`daemon  running  pid ${hello.pid}  v${hello.version}  ${list.length} session(s)`);
+    console.log(`daemon  running  pid ${hello.pid}  v${hello.build ?? hello.version}  ${list.length} session(s)`);
+    const behind = behindNote("daemon", hello.build, daemonCode());
+    // Restarting the daemon ends every terminal: said with it, so nobody does it for a line of status.
+    if (behind) notes.push(`${behind}\n        Restarting it ends every terminal (\`spectraweaver down --all\`, \`up\`, then Restore in the browser): only when a release's notes say the daemon needs it, or at a moment you choose.`);
   } else {
     console.log("daemon  not running");
   }
   const server = await verifiedServer(paths);
-  if (server) console.log(`server  running  pid ${server.pid}  ${browserUrl(server.host, server.port)}`);
-  else console.log("server  not running");
+  if (server) {
+    console.log(`server  running  pid ${server.pid}  v${server.build ?? "?"}  ${browserUrl(server.host, server.port)}`);
+    const behind = behindNote("server", server.build, serverCode());
+    if (behind) notes.push(`${behind}\n        \`spectraweaver down && spectraweaver up\` picks it up, and ends no terminal; then reload the page.`);
+  } else {
+    console.log("server  not running");
+  }
+  console.log(`this    v${BUILD}  (the code these commands run)`);
+  for (const note of notes) console.log(note);
   console.log(`login   ${existsSync(paths.passwordFile) ? "password or token" : "token (no password set)"}`);
   console.log(`state   ${paths.stateDir}`);
   if (process.platform === "linux") console.log(`boot    ${autostartStatus(paths)}`);
@@ -545,7 +556,7 @@ async function cmdServer(args: string[]): Promise<void> {
     allowHosts: flags.values.get("allow-host") ?? instance.allowHosts ?? [],
     development: process.env.SPECTRAWEAVER_DEV === "1",
   }).catch((error: Error) => fail(error.message));
-  const state: ServerState = { pid: process.pid, host, port: handle.port };
+  const state: ServerState = { pid: process.pid, host, port: handle.port, build: BUILD };
   writeFileAtomic(paths.serverStateFile, `${JSON.stringify(state)}\n`);
   const shutdown = async () => {
     await handle.stop();
@@ -643,7 +654,7 @@ try {
     case "version":
     case "--version":
     case "-v":
-      console.log(VERSION);
+      console.log(BUILD);
       break;
     case undefined:
     case "help":

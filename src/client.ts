@@ -22,6 +22,8 @@ export interface ServerState {
   pid: number;
   host: string;
   port: number;
+  /** The version and commit the server runs from (build.ts); servers started before that say none. */
+  build?: string;
 }
 
 /**

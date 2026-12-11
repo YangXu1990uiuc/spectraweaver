@@ -14,6 +14,10 @@ const TARGETS = [
   "bun-darwin-x64",
 ];
 
+// A binary has no checkout to ask which commit it is (src/common/build.ts): it is told here.
+const commit = Bun.spawnSync(["git", "rev-parse", "--short=7", "HEAD"]).stdout.toString().trim();
+const define = /^[0-9a-f]{7}$/.test(commit) ? ["--define", `SPECTRAWEAVER_COMMIT="${commit}"`] : [];
+
 const requested = process.argv.slice(2);
 for (const target of requested.length > 0 ? requested : TARGETS) {
   if (!TARGETS.includes(target)) {
@@ -23,7 +27,7 @@ for (const target of requested.length > 0 ? requested : TARGETS) {
   const outfile = `dist/spectraweaver-${target.replace(/^bun-/, "")}`;
   console.log(`building ${outfile}`);
   const result = Bun.spawnSync(
-    [process.execPath, "build", "--compile", "--minify", `--target=${target}`, "src/cli.ts", "--outfile", outfile],
+    [process.execPath, "build", "--compile", "--minify", ...define, `--target=${target}`, "src/cli.ts", "--outfile", outfile],
     { stdout: "inherit", stderr: "inherit" },
   );
   if (result.exitCode !== 0) process.exit(result.exitCode ?? 1);

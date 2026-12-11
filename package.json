@@ -1,6 +1,6 @@
 {
   "name": "spectraweaver",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Persistent browser terminals for running many CLI agents on a dev server",
   "license": "Apache-2.0",
   "private": true,
