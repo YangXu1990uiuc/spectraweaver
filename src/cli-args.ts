@@ -110,7 +110,8 @@ Task boards (for an agent coordinating others; \`spectraweaver board --help\` ex
   spectraweaver board update TASK [--status S] [--note TEXT] [--ask QUESTION] [--tab NAME] ...
                         change one task (or add one, given --title and --status); --ask: a
                         question, a worker's for its lead, the lead's for the person;
-                        --status done --close-terminal closes its terminal too
+                        --status done (or dropped: given up) --close-terminal closes its
+                        terminal too
   spectraweaver board rm TASK [--close-terminal] [--tab NAME]
                         remove a task
   spectraweaver board status [--tab NAME]
@@ -169,7 +170,8 @@ export function parseFlags(args: string[], known: string[], options: { freeText?
     const inline = equals < 0 ? undefined : arg.slice(equals + 1);
     if (!known.includes(name)) {
       if (options.freeText) fail(`unknown option --${name}; to pass text that starts with --, put -- before the text`);
-      fail(`unknown option --${name}\n\n${USAGE}`);
+      // In a line: the whole usage, a hundred lines of it, buried the one that mattered, and an agent read them all.
+      fail(`unknown option --${name}${known.length > 0 ? ` (this command takes ${known.map((option) => `--${option}`).join(", ")})` : ""}; \`spectraweaver help\` lists every command`);
     }
     const value = BOOLEAN_FLAGS.has(name) ? "true" : (inline ?? args[++i]);
     if (value === undefined) fail(`--${name} needs a value`);

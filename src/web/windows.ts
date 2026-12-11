@@ -56,15 +56,6 @@ export function snapMove(rect: Rect, workspace: Area): Rect {
   };
 }
 
-export function frameToRect(frame: Frame, workspace: Area): Rect {
-  return {
-    left: frame.x * workspace.width,
-    top: frame.y * workspace.height,
-    width: frame.w * workspace.width,
-    height: frame.h * workspace.height,
-  };
-}
-
 /** The frame of a rectangle in the workspace, pulled inside it; `z` is carried over. */
 export function rectToFrame(rect: Rect, workspace: Area, z: number): Frame {
   const w = clamp(rect.width / workspace.width, FRAME_MIN_SIDE, 1);

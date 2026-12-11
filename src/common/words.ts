@@ -40,3 +40,12 @@ export function toolWords(agent: AgentStatus, now: number): string {
   const last = Math.max(agent.toolAt ?? 0, agent.sinceSeen ? 0 : (agent.since ?? 0));
   return agent.toolAt !== undefined && now - last >= QUIET_TURN_MS ? `no tool call for ${shortAge(now - last)}` : "";
 }
+
+/**
+ * Why an agent stopped, in the words every surface uses: "stopped: usage limit, until 23:00",
+ * and once the time it gave has passed, "stopped: usage limit, lifted".
+ */
+export function stopWords(agent: AgentStatus, now: number): string {
+  const lifts = agent.resetsAt === undefined ? "" : now >= agent.resetsAt ? ", lifted" : `, until ${clockTime(agent.resetsAt, now)}`;
+  return `stopped: ${agent.reason ?? "an error"}${lifts}`;
+}

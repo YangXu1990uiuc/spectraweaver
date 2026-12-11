@@ -10,8 +10,8 @@
 // and resizes like a terminal's, but stays open while the tab has a board.
 
 import type { BoardDirection, BoardTask, Frame, SessionView, TabView, TaskStatus } from "../common/protocol.ts";
-import { putBy } from "../common/board-terminals.ts";
-import { type Attention, boardAlarms, type Needing, needing } from "../common/attention.ts";
+import { over, putBy } from "../common/board-terminals.ts";
+import { type Attention, type Needing, needing } from "../common/attention.ts";
 import { type BoardLayout, type Direction, fitScale, layoutBoard, pickLayout, type Size } from "./board-layout.ts";
 import { agentLive, type TaskLive, taskLive } from "./board-live.ts";
 import { ago, el, loadSetting, saveSetting } from "./dom.ts";
@@ -35,7 +35,7 @@ const DETAIL_LINES_PX = 34;
 /** A tab's board window before anyone places it: the left of the tab. */
 export const DEFAULT_BOARD_FRAME: Omit<Frame, "z"> = { x: 0, y: 0, w: 0.6, h: 1 };
 
-const STATUS_LABEL: Record<TaskStatus, string> = { todo: "to do", wip: "in progress", done: "done", blocked: "blocked" };
+const STATUS_LABEL: Record<TaskStatus, string> = { todo: "to do", wip: "in progress", done: "done", blocked: "blocked", dropped: "dropped" };
 
 /** The line a person gives an agent to make it keep the board. */
 const LEAD_PROMPT =
@@ -89,10 +89,7 @@ export interface BoardWindowOptions {
 export class BoardWindow {
   readonly root: HTMLElement;
   private readonly title: HTMLSpanElement;
-  private readonly redCount: HTMLSpanElement;
-  private readonly amberCount: HTMLSpanElement;
-  private readonly askCount: HTMLSpanElement;
-  /** The tasks that need someone, one a row, above the graph: the person's first. */
+  /** The tasks that are not moving, one a row, above the graph. */
   private readonly asks: HTMLDivElement;
   /** Shows, or puts by again, the tasks done more than a day ago. */
   private readonly doneButton: HTMLButtonElement;
@@ -102,7 +99,6 @@ export class BoardWindow {
   private readonly doneText: HTMLSpanElement;
   private readonly updated: HTMLSpanElement;
   private readonly leadButton: HTMLButtonElement;
-  private readonly offBoardButton: HTMLButtonElement;
   private readonly closeButton: HTMLButtonElement;
   private readonly zoomLabel: HTMLButtonElement;
   private readonly directionButton: HTMLButtonElement;
@@ -143,12 +139,9 @@ export class BoardWindow {
   ) {
     this.tab = tab;
     this.title = el("span", { class: "board-name" });
-    this.redCount = el("span", { class: "badge agent stopped", hidden: "" });
-    this.amberCount = el("span", { class: "badge agent waiting", hidden: "" });
-    this.askCount = el("span", { class: "badge ask", hidden: "" });
-    this.asks = el("div", { class: "board-needs", hidden: "", "aria-label": "Tasks that need someone" });
+    this.asks = el("div", { class: "board-needs", hidden: "", "aria-label": "Tasks that are not moving" });
     this.showDone = loadSetting(`boardDone.${tab.id}`, "") === "shown";
-    this.doneButton = el("button", { class: "board-off", hidden: "" });
+    this.doneButton = el("button", { class: "board-done", hidden: "" });
     this.doneButton.addEventListener("click", () => {
       this.showDone = !this.showDone;
       saveSetting(`boardDone.${this.tab.id}`, this.showDone ? "shown" : "");
@@ -161,9 +154,6 @@ export class BoardWindow {
       el("span", { class: "board-icon", "aria-hidden": "true" }, ["▦"]),
       this.title,
       el("span", { class: "spacer" }),
-      this.askCount,
-      this.redCount,
-      this.amberCount,
       this.closeButton,
     ]);
 
@@ -180,21 +170,6 @@ export class BoardWindow {
       if (!lead) return;
       event.preventDefault();
       openMenu(options.terminalMenu(lead), event.clientX, event.clientY);
-    });
-    this.offBoardButton = el("button", { class: "board-off", hidden: "" });
-    this.offBoardButton.addEventListener("click", () => {
-      const rect = this.offBoardButton.getBoundingClientRect();
-      const now = Date.now();
-      openMenu(
-        this.offBoard().map((session) => ({
-          label: session.banner || session.title || session.id,
-          color: session.color,
-          note: session.exited ? "exited" : session.agent ? agentLive("", session.agent, now).text : undefined,
-          action: () => options.showTerminal(session.id),
-        })),
-        rect.left,
-        rect.bottom + 4,
-      );
     });
     const zoomOut = el("button", { class: "icon-btn", title: "Zoom out (Ctrl + − or Ctrl + wheel)", "aria-label": "Zoom out" }, ["−"]);
     const zoomIn = el("button", { class: "icon-btn", title: "Zoom in (Ctrl + = or Ctrl + wheel)", "aria-label": "Zoom in" }, ["+"]);
@@ -213,7 +188,6 @@ export class BoardWindow {
       this.doneButton,
       el("span", { class: "spacer" }),
       this.updated,
-      this.offBoardButton,
       this.leadButton,
       el("span", { class: "board-view" }, [this.directionButton, zoomOut, this.zoomLabel, zoomIn]),
     ]);
@@ -352,7 +326,6 @@ export class BoardWindow {
       tab.boardWindow?.direction,
       board?.lead ? shownState(sessions.get(board.lead)) : null,
       (board?.tasks ?? []).map((task) => (task.session ? shownState(sessions.get(task.session)) : null)),
-      this.offBoard().map((session) => [session.id, shownState(session)]),
     ]);
     if (shown === this.shown) return;
     this.shown = shown;
@@ -362,16 +335,6 @@ export class BoardWindow {
   /** Times shown relative to now ("3 min ago", "idle 12m") move on. */
   refresh(): void {
     this.render();
-  }
-
-  /** The tab's terminals put away that neither a task nor the lead button brings back. */
-  private offBoard(): SessionView[] {
-    const board = this.tab.board;
-    if (!board) return [];
-    const named = new Set(board.tasks.flatMap((task) => (task.session ? [task.session] : [])));
-    return [...this.sessions.values()]
-      .filter((session) => session.tab === this.tab.id && session.hidden && session.id !== board.lead && !named.has(session.id))
-      .sort((a, b) => a.createdAt - b.createdAt);
   }
 
   dispose(): void {
@@ -391,22 +354,11 @@ export class BoardWindow {
     this.closeButton.hidden = board !== undefined;
     const needs = needing(board, this.sessions, now);
     this.renderNeeds(needs);
-    if (!board) {
-      this.redCount.hidden = this.amberCount.hidden = true;
-      return;
-    }
+    if (!board) return;
 
     const lives = new Map<string, TaskLive | null>();
     for (const task of board.tasks) lives.set(task.id, taskLive(task, task.session ? this.sessions.get(task.session) : undefined, now));
-    const { red, amber } = boardAlarms(this.tab, this.sessions, now);
-    this.redCount.hidden = red === 0;
-    this.redCount.textContent = `${red} stuck`;
-    this.redCount.title = "Tasks nothing will go on with until someone acts: their terminal is closed, nothing runs in it, or an error stopped its agent";
-    this.amberCount.hidden = amber === 0;
-    this.amberCount.textContent = `${amber} waiting`;
-    this.amberCount.title = "Tasks that wait for someone: an agent idle on a task in progress, a dialog open, a worker's question, a task blocked";
-
-    // Tasks done more than a day ago are put by: with dozens of them the board shows little else.
+    // Tasks done or dropped more than a day ago are put by: with dozens of them the board shows little else.
     const old = board.tasks.filter((task) => putBy(task, now));
     this.doneButton.hidden = old.length === 0;
     this.doneButton.textContent = this.showDone ? `put ${old.length} old done by` : `+${old.length} done put by`;
@@ -422,35 +374,26 @@ export class BoardWindow {
   }
 
   /**
-   * The tasks that need someone, a row each above the graph, so that they do not have to be
-   * looked for among the cards: first what waits for the person, then the rest, what will not
-   * go on at all before what merely waits, the longest first. A click selects the task.
+   * The tasks that are not moving, a row each above the graph, so that they do not have to be
+   * looked for among the cards: which, why in a few words, and what was said on it; the longest
+   * first. One list: whom each waits for is in its words. A click selects the task.
    */
   private renderNeeds(needs: readonly Needing[]): void {
-    const yours = needs.filter(({ why }) => why.tone === "you");
-    const others = needs.filter(({ why }) => why.tone !== "you");
-    this.askCount.hidden = yours.length === 0;
-    this.askCount.textContent = `? ${yours.length} for you`;
-    this.askCount.title = "Tasks with a question only you can answer";
     this.asks.hidden = needs.length === 0;
     // Rebuilt only when it changed: a row replaced under the pointer loses the click.
-    const shown = JSON.stringify(needs.map(({ task, why }) => [task.id, task.title, why.tone, why.label, why.text]));
+    const shown = JSON.stringify(needs.map(({ task, why }) => [task.id, task.title, why.label, why.text]));
     if (this.asks.dataset.shown === shown) return;
     this.asks.dataset.shown = shown;
     const row = ({ task, why }: Needing) => {
-      const more = why.tone === "you" ? "\nAnswer the lead in its terminal; it closes the question." : "";
-      const button = el("button", { class: `board-need need-${why.tone}`, type: "button", title: `${task.id} ${task.title}\n${why.label}${why.text ? `\n${why.text}` : ""}${more}` }, [
+      const button = el("button", { class: "board-need", type: "button", title: `${task.id} ${task.title}\n${why.label}${why.text ? `\n${why.text}` : ""}` }, [
         el("span", { class: "task-id" }, [task.id]),
-        ...(why.tone === "you" ? [] : [el("span", { class: "need-label" }, [why.label])]),
-        el("span", { class: "board-need-text" }, [why.tone === "you" ? why.text! : `${task.title}${why.said && why.text ? `: ${why.text}` : ""}`]),
+        el("span", { class: "need-label" }, [why.label]),
+        el("span", { class: "board-need-text" }, [`${task.title}${why.said && why.text ? `: ${why.text}` : ""}`]),
       ]);
       button.addEventListener("click", () => this.reveal(task.id));
       return button;
     };
-    this.asks.replaceChildren(
-      ...(yours.length > 0 ? [el("span", { class: "board-needs-title need-you" }, ["Waiting for you to decide"]), ...yours.map(row)] : []),
-      ...(others.length > 0 ? [el("span", { class: "board-needs-title" }, ["Not moving until someone acts"]), ...others.map(row)] : []),
-    );
+    this.asks.replaceChildren(el("span", { class: "board-needs-title" }, ["Not moving"]), ...needs.map(row));
   }
 
   private renderSummary(now: number): void {
@@ -459,7 +402,7 @@ export class BoardWindow {
     const count = (status: TaskStatus) => board.tasks.filter((task) => task.status === status).length;
     const done = count("done");
     this.progress.replaceChildren(
-      ...(["done", "wip", "blocked"] as const).map((status) => {
+      ...(["done", "wip", "blocked", "dropped"] as const).map((status) => {
         const segment = el("span", { class: `status-${status}` });
         segment.style.width = `${total > 0 ? (count(status) / total) * 100 : 0}%`;
         return segment;
@@ -467,7 +410,7 @@ export class BoardWindow {
     );
     this.progress.setAttribute(
       "aria-label",
-      (["done", "wip", "blocked", "todo"] as const).map((status) => `${count(status)} ${STATUS_LABEL[status]}`).join(", "),
+      (["done", "wip", "blocked", "todo", "dropped"] as const).map((status) => `${count(status)} ${STATUS_LABEL[status]}`).join(", "),
     );
     this.doneText.textContent = `${done}/${total} done`;
     const lead = board.lead ? this.sessions.get(board.lead) : undefined;
@@ -484,16 +427,6 @@ export class BoardWindow {
         this.leadButton.replaceChildren(name, el("span", { class: `badge agent ${live?.kind ?? "idle"}` }, [text]));
       }
       this.leadButton.title = "Show the lead's terminal (right-click for more)";
-      this.leadButton.classList.toggle("alarm", live?.alarm === "red");
-    }
-    const off = this.offBoard();
-    this.offBoardButton.hidden = off.length === 0;
-    if (off.length > 0) {
-      const alarms = off.map((session) => (session.agent ? agentLive("", session.agent, now).alarm : undefined));
-      this.offBoardButton.textContent = `+${off.length} off the board`;
-      this.offBoardButton.title = `${off.length === 1 ? "A terminal" : `${off.length} terminals`} put away that no task names: click to bring one out`;
-      this.offBoardButton.classList.toggle("alarm", alarms.includes("red"));
-      this.offBoardButton.classList.toggle("asking", !alarms.includes("red") && alarms.includes("amber"));
     }
   }
 
@@ -638,17 +571,17 @@ export class BoardWindow {
       }
       const live = lives.get(task.id) ?? null;
       const why = whys.get(task.id);
-      // One that needs someone is bright, in the colour of whom it waits for; the others are quiet.
-      const unknown = !why && task.status === "wip" && live?.kind === "unknown";
-      const className = `task status-${task.status}${why ? ` need need-${why.tone}` : ""}${unknown ? " unknown" : ""}${this.selected === task.id ? " selected" : ""}`;
+      // Its colour is what the task is; one that is not moving has the one colour for that, whatever the reason.
+      const className = `task status-${task.status}${why ? " need" : ""}${this.selected === task.id ? " selected" : ""}`;
       if (card.className !== className) card.className = className;
       // Its content is rebuilt only when it changed: a card's text replaced under the pointer
       // would lose the click (and the double click) on it.
       // The other tasks its terminal works on: the card names those, and not the terminal, which is this card.
       const also = task.session ? board.tasks.filter((other) => other.session === task.session && other.id !== task.id).map((other) => other.id) : [];
       // What a quiet card says under its title: what its terminal does, and its note.
-      const doing = task.status === "done" ? "" : (live?.text ?? "");
-      const quiet = [doing || (task.note ? "" : STATUS_LABEL[task.status]), task.note].filter(Boolean).join(" · ");
+      const doing = over(task) ? "" : (live?.text ?? "");
+      // A task given up says so before its note, which says why: its colour alone is no word.
+      const quiet = [doing || (task.note && task.status !== "dropped" ? "" : STATUS_LABEL[task.status]), task.note].filter(Boolean).join(" · ");
       const content = JSON.stringify([compact, task.title, task.status, why?.label, quiet, also]);
       if (card.dataset.shown !== content) {
         card.dataset.shown = content;
@@ -756,9 +689,9 @@ export class BoardWindow {
     const why = whys.get(task.id);
     const parts: HTMLElement[] = [
       el("strong", {}, [`${task.id} ${task.title}`]),
-      // What SpectraWeaver sees for itself, then what the board was told: they are told apart.
-      ...(why ? [el("span", { class: `need-label need-${why.tone}`, title: why.text ?? "" }, [why.label])] : []),
-      el("span", { class: `status-pill status-${task.status}`, title: "The status the board was given for this task" }, [`says: ${STATUS_LABEL[task.status]}`]),
+      // Why it is not moving, then what the board was told: they are told apart.
+      ...(why ? [el("span", { class: "need-label", title: why.text ?? "" }, [why.label])] : []),
+      el("span", { class: "board-muted", title: "The status the board was given for this task" }, [`says: ${STATUS_LABEL[task.status]}`]),
     ];
     if (task.after?.length) {
       const waits = task.after.map((id) => `${id}${status.get(id) === "done" ? " ✓" : ""}`).join(", ");

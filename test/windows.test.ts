@@ -6,7 +6,6 @@ import { expect, test } from "bun:test";
 import { normalizeFrame } from "../src/common/protocol.ts";
 import {
   cellFrame,
-  frameToRect,
   MIN_WINDOW,
   moveRect,
   placeWindow,
@@ -33,11 +32,9 @@ test("a frame from a browser is checked, rounded and kept inside the workspace",
   expect(normalizeFrame({ x: 0.1, y: 0.1, w: 0.2, h: 0.2 })).toBeNull();
 });
 
-test("frames and rectangles convert both ways; a rectangle over the edge is pulled inside", () => {
+test("a rectangle becomes a frame, as fractions of the workspace; one over the edge is pulled inside", () => {
   const frame = { x: 0.25, y: 0.5, w: 0.5, h: 0.25, z: 2 };
-  const rect = frameToRect(frame, workspace);
-  expect(rect).toEqual({ left: 400, top: 450, width: 800, height: 225 });
-  expect(rectToFrame(rect, workspace, 2)).toEqual(frame);
+  expect(rectToFrame({ left: 400, top: 450, width: 800, height: 225 }, workspace, 2)).toEqual(frame);
   expect(rectToFrame({ left: 1500, top: -50, width: 800, height: 225 }, workspace, 0)).toEqual({ x: 0.5, y: 0, w: 0.5, h: 0.25, z: 0 });
 });
 

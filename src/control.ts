@@ -67,6 +67,8 @@ function keyBytes(name: string): string | undefined {
  */
 export async function cmdList(args: string[]): Promise<void> {
   const flags = parseFlags(args, ["json", "tab", "all"]);
+  // A name given without --tab listed the own tab all the same, and read as if it had been heard.
+  if (flags.rest.length > 0) fail(`usage: spectraweaver ls [--json] [--tab NAME | --all] (for one tab: --tab ${JSON.stringify(flags.rest[0])})`);
   if (flag(flags, "tab") !== undefined && flag(flags, "all") !== undefined) fail("--tab or --all, not both");
   const paths = resolvePaths();
   const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions");
@@ -586,7 +588,7 @@ export async function cmdAlarm(args: string[]): Promise<void> {
   console.log(shown(session.alarm));
 }
 
-const STATUS_WORDS: Record<BoardTask["status"], string> = { todo: "to do", wip: "in progress", done: "done", blocked: "blocked" };
+const STATUS_WORDS: Record<BoardTask["status"], string> = { todo: "to do", wip: "in progress", done: "done", blocked: "blocked", dropped: "dropped" };
 
 /**
  * Says, on standard error, when the terminal a command names is in another tab than the one the
@@ -652,7 +654,7 @@ export async function cmdNew(args: string[]): Promise<void> {
     const found = await serverCall<{ tab: TabView }>(paths, "GET", `/api/v1/board?tab=${encodeURIComponent(request.tab)}`);
     if (!found) fail("--task needs the server; start it with `spectraweaver up`");
     const task = found.tab.board?.tasks.find((candidate) => candidate.id === taskId);
-    if (!task) fail(`there is no task "${taskId}" on the board of “${found.tab.name}” (\`spectraweaver board show\` lists them)`);
+    if (!task) fail(`there is no task "${taskId}" on the board of ${JSON.stringify(found.tab.name)} (\`spectraweaver board show\` lists them)`);
     taskPath = `/api/v1/board/task?tab=${encodeURIComponent(found.tab.id)}&id=${encodeURIComponent(taskId)}`;
     taskStatus = task.status;
   }

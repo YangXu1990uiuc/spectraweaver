@@ -388,7 +388,7 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   };
   const set = await run(["board", "set", "-"], JSON.stringify(board), asLead);
   expect(set.code).toBe(0);
-  expect(set.out.trim()).toBe("board of “Project”: 4 tasks: 1 done, 2 wip, 1 blocked");
+  expect(set.out.trim()).toBe('board of "Project": 4 tasks: 1 done, 2 wip, 1 blocked');
   expect(set.err).toContain('warning: task "T4": there is no terminal ffffffff');
 
   const listed = await listing();
@@ -417,7 +417,7 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   const asWorker = { SPECTRAWEAVER_SESSION_ID: worker };
   const beforeUpdates = new Date().toISOString();
   const updated = await run(["board", "update", "T3", "--status", "wip", "--note", "API merged, starting the page"], undefined, asWorker);
-  expect(updated.out.trim()).toBe("T3 wip; board of “Project”: 4 tasks: 1 done, 3 wip");
+  expect(updated.out.trim()).toBe('T3 wip; board of "Project": 4 tasks: 1 done, 3 wip');
   // T3 named no terminal: the worker that marks it works on it, and is told it is named now.
   expect(updated.err).toBe(`warning: task "T3" named no terminal: it names this one now (${worker}), which marked it; --session ID says another\n`);
   const taskOf = async (id: string) => (await listing()).tabs.find((candidate) => candidate.id === tab.id)?.board?.tasks.find((task) => task.id === id);
@@ -440,7 +440,7 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   expect((await taskOf("T3"))?.note).toBeUndefined();
   // A task the board does not have is added, given its status.
   expect((await run(["board", "update", "T5", "--status", "todo", "--title", "Docs", "--after", "T3,T4"], undefined, asLead)).out).toBe(
-    "T5 added (todo); board of “Project”: 5 tasks: 1 done, 3 wip, 1 todo\n",
+    'T5 added (todo); board of "Project": 5 tasks: 1 done, 3 wip, 1 todo\n',
   );
   expect(await taskOf("T5")).toEqual({ id: "T5", title: "Docs", status: "todo", after: ["T3", "T4"], updatedAt: expect.any(Number), updatedBy: lead });
   const unknown = await run(["board", "update", "T9", "--note", "x"], undefined, asLead);
@@ -599,7 +599,7 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   expect(held.code).toBe(1);
   expect(held.err).toContain('the task was not removed: T5 waits for "T3"');
   await run(["board", "update", "T7", "--status", "todo", "--title", "Scratch"], undefined, asLead);
-  expect((await run(["board", "rm", "T7"], undefined, asLead)).out.trim()).toMatch(/^T7 removed; board of “Project”: 6 tasks/);
+  expect((await run(["board", "rm", "T7"], undefined, asLead)).out.trim()).toMatch(/^T7 removed; board of "Project": 6 tasks/);
   expect((await run(["board", "rm", "T7"], undefined, asLead)).err).toContain('there is no task "T7" on the board');
 
   // A worker's question is for its lead: on the board, listed apart from what waits for the person,
@@ -630,13 +630,24 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   expect(pointed).toContain("In progress, but naming no terminal (if one works on it: board update ID --session TERMINAL):\n  T3 Login page");
   expect(pointed).toContain(`Their tasks are done, their terminal is still open (if it is no longer needed: spectraweaver close ID):\n  terminal ${worker}: shell  ✓ T2`);
 
+  // A direction given up is dropped: it stays on the board with why, is over as a done task is,
+  // and its terminal can be closed with it.
+  await run(["board", "update", "T9", "--status", "wip", "--title", "Distillation"], undefined, asLead);
+  const forDropped = (await run(["new", "--task", "T9", "--cwd", project], undefined, asLead)).out.trim();
+  const dropped = await run(["board", "update", "T9", "--status", "dropped", "--note", "worse than fine-tuning", "--close-terminal"], undefined, asLead);
+  expect(dropped.out).toMatch(/^T9 dropped; board of "Project": \d+ tasks: .*1 dropped\nterminal \S+ closed\n$/);
+  expect(await taskOf("T9")).toMatchObject({ status: "dropped", note: "worse than fine-tuning" });
+  await eventually(() => session(forDropped), (found) => found === undefined, "the dropped task's terminal closed");
+  expect((await run(["board", "update", "T9", "--status", "abandoned"], undefined, asLead)).err).toContain("must be one of todo, wip, done, blocked, dropped");
+  await run(["board", "rm", "T9"], undefined, asLead);
+
   // A terminal made for a task: the task names it, and is in progress if it was to do.
   await run(["board", "update", "T8", "--status", "todo", "--title", "Cleanup"], undefined, asLead);
   const forTask = (await run(["new", "--task", "T8", "--cwd", project], undefined, asLead)).out.trim();
   expect(await taskOf("T8")).toMatchObject({ status: "wip", session: forTask });
   const noTask = await run(["new", "--task", "T99", "--cwd", project], undefined, asLead);
   expect([noTask.code, noTask.out]).toEqual([1, ""]);
-  expect(noTask.err).toContain('there is no task "T99" on the board of “Project”');
+  expect(noTask.err).toContain('there is no task "T99" on the board of "Project"');
   // Done, and its terminal closed with it; not a terminal another task not done still names, nor the lead's.
   const closing = await run(["board", "update", "T8", "--status", "done", "--close-terminal"], undefined, asLead);
   expect(closing.out).toContain(`terminal ${forTask} closed`);
@@ -672,7 +683,7 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   expect(nowhere.code).toBe(1);
   expect(nowhere.err).toContain("say which tab");
 
-  expect((await cli("board", "clear", "--tab", "Project")).trim()).toBe("“Project” has no board now");
+  expect((await cli("board", "clear", "--tab", "Project")).trim()).toBe('"Project" has no board now');
   const cleared = (await listing()).tabs.find((candidate) => candidate.id === tab.id)!;
   expect(cleared.board).toBeUndefined();
   expect(cleared.boardWindow?.open).toBe(false);
@@ -790,6 +801,11 @@ test("commands say plainly what is wrong", async () => {
   expect(key.err).toContain("unknown key: hyperspace");
   const dashes = await run(["send", "ffffffff", "git", "push", "--force"]);
   expect(dashes.err).toContain("unknown option --force; to pass text that starts with --, put -- before the text");
+  // An option a command does not take: said in a line, with those it takes; not followed by the whole usage.
+  const stray = await run(["ls", "--wide"]);
+  expect([stray.code, stray.err]).toEqual([1, "unknown option --wide (this command takes --json, --tab, --all); `spectraweaver help` lists every command\n"]);
+  // A name given to ls without --tab is not quietly ignored.
+  expect((await run(["ls", "Project"])).err).toBe('usage: spectraweaver ls [--json] [--tab NAME | --all] (for one tab: --tab "Project")\n');
   // Asking for help runs nothing; an argument a command does not take is refused.
   const help = await run(["down", "-h"]);
   expect(help.code).toBe(0);

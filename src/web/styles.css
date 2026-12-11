@@ -13,7 +13,8 @@
   --accent: #0078d4;
   --link: #4daafc;
   --warn: #cca700;
-  --alert: #d13438; /* bell marks: readable on the light tints of tabs and tiles */
+  /* A task that is not moving, whatever the reason: the one colour that asks to be looked at. */
+  --stalled: #f0b34a;
   --danger: #f14c4c;
   --ok: #2ea043;
   --topbar-h: 40px;
@@ -222,18 +223,6 @@ code {
   font-weight: 600;
 }
 
-.tab-count {
-  padding: 0 6px;
-  font-size: 11px;
-  color: #1b1b1b;
-  background: rgba(0, 0, 0, 0.14);
-  border-radius: 8px;
-}
-
-.tab-alert {
-  color: var(--alert);
-}
-
 .tab-more {
   visibility: hidden;
   padding: 0 4px;
@@ -304,6 +293,12 @@ code {
   background: transparent;
   border: none;
   border-radius: 4px;
+}
+
+.menu-heading {
+  padding: 6px 10px 2px;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .menu .item:hover:not(:disabled) {
@@ -414,17 +409,6 @@ code {
 .tile.focused {
   /* Twice as thick: a ring outside the border, so the terminal's area stays the same. */
   box-shadow: 0 0 0 1px var(--tint);
-}
-
-.tile.bell,
-.tile.alarm {
-  border-color: var(--alert);
-  box-shadow: 0 0 0 1px var(--alert);
-}
-
-.tile.asking {
-  border-color: #f5a623;
-  box-shadow: 0 0 0 1px #f5a623;
 }
 
 /* Files dragged over a terminal's window: dropped, they are uploaded and their paths typed in. */
@@ -543,57 +527,23 @@ code {
   color: var(--danger);
 }
 
-/* What the terminal's coding agent is doing. The header is a light tint, so dark text on soft fills. */
+/*
+ * What the terminal's coding agent is doing, in a few plain words on its header. Nothing else on
+ * a window says it: no fill, no outline, no mark. A window is looked at for what its terminal
+ * says, and a dialog or a stop shows there; the colours are the board's to use.
+ */
 .badge.agent {
-  max-width: 30%;
+  max-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
-  border: 1px solid transparent;
-}
-
-.badge.agent.working {
-  color: #fff;
-  background: #2f6fd1;
-}
-
-.badge.agent.idle {
-  color: rgba(0, 0, 0, 0.7);
-  background: rgba(255, 255, 255, 0.45);
-  border-color: rgba(0, 0, 0, 0.2);
-}
-
-/* Neither working nor idle nor anything known: drawn unlike every state that is. */
-.badge.agent.unknown {
-  color: rgba(0, 0, 0, 0.65);
+  color: rgba(0, 0, 0, 0.72);
   background: transparent;
-  border: 1px dashed rgba(0, 0, 0, 0.45);
 }
 
-.badge.agent.waiting {
-  color: #1b1b1b;
-  background: #f5a623;
-  font-weight: 600;
-}
-
-.badge.ask {
-  color: #1b1b1b;
-  background: #c792ea;
-  font-weight: 600;
-}
-
-.badge.agent.stopped {
-  color: #fff;
-  background: var(--alert);
-  font-weight: 600;
-}
-
-.bell-dot {
-  display: none;
-  color: var(--alert);
-}
-
-.tile.bell .bell-dot {
-  display: inline;
+/* On the board's own dark rows (the lead's button), the same words in the page's muted colour. */
+.board-lead .badge.agent {
+  max-width: none;
+  color: var(--muted);
 }
 
 .icon-btn {
@@ -739,19 +689,6 @@ body.resizing {
 .grid.windows .tile.focused {
   box-shadow:
     0 0 0 1px var(--tint),
-    0 4px 16px rgba(0, 0, 0, 0.45);
-}
-
-.grid.windows .tile.bell,
-.grid.windows .tile.alarm {
-  box-shadow:
-    0 0 0 1px var(--alert),
-    0 4px 16px rgba(0, 0, 0, 0.45);
-}
-
-.grid.windows .tile.asking {
-  box-shadow:
-    0 0 0 1px #f5a623,
     0 4px 16px rgba(0, 0, 0, 0.45);
 }
 
@@ -1110,10 +1047,6 @@ dialog section {
   letter-spacing: 0.04em;
 }
 
-.board-needs-title.need-you {
-  color: #c792ea;
-}
-
 .board-need,
 .board-need:hover:not(:disabled) {
   display: flex;
@@ -1142,22 +1075,8 @@ dialog section {
 .board-detail .need-label {
   padding: 0 6px;
   color: #141414;
+  background: var(--stalled);
   border-radius: 8px;
-}
-
-.need-label.need-you,
-.board-need.need-you .need-label {
-  background: #c792ea;
-}
-
-.need-label.need-red,
-.board-need.need-red .need-label {
-  background: #f47067;
-}
-
-.need-label.need-amber,
-.board-need.need-amber .need-label {
-  background: #f0b34a;
 }
 
 .board-need-text {
@@ -1167,18 +1086,9 @@ dialog section {
   text-overflow: ellipsis;
 }
 
-.board-need.need-you .board-need-text {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.board-detail-asks-lead {
-  color: #f0b34a;
-  font-weight: 600;
-}
-
+.board-detail-asks-lead,
 .board-detail-ask {
-  color: #c792ea;
+  color: var(--stalled);
   font-weight: 600;
 }
 
@@ -1196,15 +1106,19 @@ dialog section {
 }
 
 .board-progress .status-done {
-  background: #5fb26c;
+  background: #9fd3a8;
 }
 
 .board-progress .status-wip {
-  background: #4f86d9;
+  background: #9dbcec;
 }
 
 .board-progress .status-blocked {
-  background: #d9534f;
+  background: var(--stalled);
+}
+
+.board-progress .status-dropped {
+  background: #7d4340;
 }
 
 .board-lead {
@@ -1216,30 +1130,11 @@ dialog section {
   border-radius: 10px;
 }
 
-.board-lead.alarm {
-  border-color: var(--alert);
-  box-shadow: 0 0 0 1px var(--alert);
-}
-
-.board-lead .badge.agent {
-  max-width: none;
-}
-
-/* Terminals put away that no task names: the board is the only way back to them. */
-.board-off {
+/* Shows, or puts by again, the tasks over for more than a day. */
+.board-done {
   padding: 1px 8px;
   font-size: 12px;
   border-radius: 10px;
-}
-
-.board-off.alarm {
-  border-color: var(--alert);
-  box-shadow: 0 0 0 1px var(--alert);
-}
-
-.board-off.asking {
-  border-color: #f5a623;
-  box-shadow: 0 0 0 1px #f5a623;
 }
 
 /* The graph's viewport: a drag on its background pans, Ctrl + wheel zooms. */
@@ -1342,71 +1237,54 @@ dialog section {
   filter: brightness(1.06);
 }
 
-/* Quiet cards: a task that needs no one is dark, tinted by the status the board was given for it.
-   Bright is kept for the tasks that need someone (below), so those are what the eye finds. */
-.task.status-todo {
-  color: var(--text);
-  background: #262626;
-  border-color: #555555;
-}
-
-.task.status-wip {
-  color: #d5e4f8;
-  background: #1d2b40;
-  border-color: #4f7fc0;
-}
-
-/* In progress, and what its agent is doing is not known: neither at work nor stopped, and drawn as neither. */
-.task.unknown {
-  border-style: dashed;
-}
-
-.task.status-done {
-  color: #a9d6b1;
-  background: #1c2620;
-  border-color: #3a6646;
-}
-
+/*
+ * A card's colour is what its task is: to do (grey), in progress (blue), done (green). Blue and
+ * green are the colours of things going well, and nobody needs telling so. One more colour, the
+ * only one that asks to be looked at, is for a task that is not moving, whatever the reason; and
+ * a direction given up is dark red and struck through: it is over, and needs no one.
+ */
+.task.status-todo,
 .task.status-blocked {
   color: var(--text);
-  background: #262626;
-  border-color: #555555;
+  background: #2a2a2a;
+  border-color: #5a5a5a;
 }
 
 .task.status-todo:hover:not(:disabled) {
-  background: #2e2e2e;
+  background: #303030;
 }
 
+.task.status-wip,
 .task.status-wip:hover:not(:disabled) {
-  background: #22334c;
+  color: #141414;
+  background: #9dbcec;
+  border-color: #9dbcec;
 }
 
+.task.status-done,
 .task.status-done:hover:not(:disabled) {
-  background: #212d26;
+  color: #141414;
+  background: #9fd3a8;
+  border-color: #9fd3a8;
 }
 
-/* A task that needs someone: filled, in the colour of whom it waits for, and it says why. */
+.task.status-dropped,
+.task.status-dropped:hover:not(:disabled) {
+  color: #d8a09c;
+  background: #3a2222;
+  border-color: #7d4340;
+}
+
+.task.status-dropped .task-title {
+  text-decoration: line-through;
+}
+
+/* Not moving: stopped, idle, waiting, blocked, asking. It says why in words. */
 .task.need,
 .task.need:hover:not(:disabled) {
   color: #141414;
-}
-
-.task.need-you,
-.task.need-you:hover:not(:disabled) {
-  background: #c792ea;
-  border-color: #c792ea;
-}
-
-.task.need-red,
-.task.need-red:hover:not(:disabled) {
-  background: #f47067;
-  border-color: #f47067;
-}
-
-.task.need-amber,
-.task.need-amber:hover:not(:disabled) {
-  background: #f0b34a;
-  border-color: #f0b34a;
+  background: var(--stalled);
+  border-color: var(--stalled);
 }
 
 .need-label {
@@ -1468,15 +1346,14 @@ dialog section {
   border-radius: 4px;
 }
 
-.task.status-todo .task-term {
+.task.status-todo .task-term,
+.task.status-blocked .task-term,
+.task.status-dropped .task-term {
   background: rgba(255, 255, 255, 0.1);
 }
 
-.task-live .badge.agent {
-  max-width: none;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.task.need .task-term {
+  background: rgba(0, 0, 0, 0.12);
 }
 
 .task-note {
@@ -1557,29 +1434,6 @@ dialog section {
 
 .board-detail strong {
   color: #e8e8e8;
-}
-
-.status-pill {
-  padding: 0 6px;
-  font-size: 11px;
-  color: #111111;
-  border-radius: 8px;
-}
-
-.status-pill.status-todo {
-  background: var(--muted);
-}
-
-.status-pill.status-wip {
-  background: #9dbcec;
-}
-
-.status-pill.status-done {
-  background: #9fd3a8;
-}
-
-.status-pill.status-blocked {
-  background: #eba0a2;
 }
 
 .board-empty {

@@ -30,7 +30,7 @@ export function boardName(board: Board | undefined, sessionId: string, tabName: 
   if (board.lead === sessionId) return { text: `lead · ${board.title || `${tabName} board`}` };
   const tasks = tasksOf(board, sessionId);
   if (tasks.length === 0) return undefined;
-  const open = tasks.filter((task) => task.status !== "done");
+  const open = tasks.filter((task) => !over(task));
   if (open.length > 0) return { text: open.map((task) => `${task.id} ${task.title}`).join(" · "), task: open[0]!.id };
   // Changed last; without stamps (a board from before them), the last on the board.
   const last = tasks.reduce((latest, task) => ((task.updatedAt ?? 0) >= (latest.updatedAt ?? 0) ? task : latest));
@@ -48,12 +48,17 @@ export function questions(board: Board | undefined): { person: BoardTask[]; lead
   return { person: asking.filter((task) => !fromWorker(task)), lead: asking.filter(fromWorker) };
 }
 
+/** Done, or given up ("dropped"): nothing more is to happen with it. */
+export function over(task: BoardTask): boolean {
+  return task.status === "done" || task.status === "dropped";
+}
+
 /** How long a task done stays in view; after that it is put by, on the board and in `board status`. */
 export const DONE_KEPT_MS = 24 * 3600_000;
 
-/** A task done long enough ago to be put by. One whose time is not known stays. */
+/** A task over (done, or dropped) long enough ago to be put by. One whose time is not known stays. */
 export function putBy(task: BoardTask, now: number): boolean {
-  return task.status === "done" && task.updatedAt !== undefined && now - task.updatedAt > DONE_KEPT_MS;
+  return over(task) && task.updatedAt !== undefined && now - task.updatedAt > DONE_KEPT_MS;
 }
 
 /** The tasks in progress a terminal is named for. */

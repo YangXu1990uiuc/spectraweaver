@@ -96,7 +96,7 @@ export function controlRoutes(control: Control, token: () => string | null, host
   const string = (value: unknown) => (typeof value === "string" ? value : undefined);
   const failed = (error: unknown) => new Response((error as Error).message, { status: 400 });
   const tabParam = (request: Request) => new URL(request.url).searchParams.get("tab")?.trim() ?? "";
-  const noTab = (name: string) => new Response(`no tab named “${name}”`, { status: 404 });
+  const noTab = (name: string) => new Response(`no tab named ${JSON.stringify(name)}`, { status: 404 });
 
   return {
     "/api/v1/sessions": {

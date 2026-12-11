@@ -46,6 +46,8 @@ export function observe(
   previous: Revival | undefined,
   claimed: Set<string>,
   deps: RevivalDeps,
+  /** The conversation its agent named through its hooks, if it runs them: its own word, as the registry's is. */
+  hooked?: string,
 ): Revival {
   const shellCwd = deps.processCwd(session.pid) ?? session.cwd;
   const revival: Revival = { cwd: shellCwd, cols: session.cols, rows: session.rows };
@@ -58,6 +60,7 @@ export function observe(
   const kept = previous?.agent?.pid === running.pid ? previous.agent.conversation : undefined;
   const conversation =
     exactConversation(agent, running.pid, deps.dirs) ??
+    (hooked && isConversationId(hooked) ? hooked.toLowerCase() : undefined) ??
     kept ??
     fromArgs(agent, args, claimed) ??
     latestIn(agent, cwd, running.pid, claimed, deps.conversations);

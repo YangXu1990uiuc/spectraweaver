@@ -4,7 +4,7 @@
 
 import { TAB_COLORS, type TabView } from "../common/protocol.ts";
 import { el } from "./dom.ts";
-import { closeMenu, openMenu } from "./menu.ts";
+import { closeMenu, type MenuItem, openMenu } from "./menu.ts";
 
 /** Drag type for moving a session's tile onto a tab. */
 export const SESSION_DRAG_TYPE = "application/x-spectraweaver-session";
@@ -21,28 +21,31 @@ export interface TabStripHandlers {
   moveSession(sessionId: string, tabId: string): void;
   /** Opens the tab's task board window (an empty one says how to get a board). */
   showBoard(id: string): void;
+  /**
+   * The tab's terminals put away that no task of its board names, to bring out from the tab's
+   * menu: nothing on the board leads to them, and they are the coordinator's to keep track of.
+   */
+  putAway(id: string): MenuItem[];
 }
 
 interface TabItem {
   root: HTMLDivElement;
   name: HTMLSpanElement;
-  count: HTMLSpanElement;
-  alert: HTMLSpanElement;
   more: HTMLButtonElement;
 }
 
 export interface TabStripState {
   tabs: TabView[];
   activeId: string | null;
+  /** How many terminals each tab has, for its tooltip. */
   counts: Map<string, number>;
-  alerts: Set<string>;
 }
 
 /** The workspace tabs in the top bar. */
 export class TabStrip {
   readonly element: HTMLDivElement;
   private readonly list: HTMLDivElement;
-  private state: TabStripState = { tabs: [], activeId: null, counts: new Map(), alerts: new Set() };
+  private state: TabStripState = { tabs: [], activeId: null, counts: new Map() };
   private readonly items = new Map<string, TabItem>();
   private editing: string | null = null;
   private renameWhenShown: string | null = null;
@@ -107,23 +110,21 @@ export class TabStrip {
   private updateItem(item: TabItem, tab: TabView): void {
     const active = tab.id === this.state.activeId;
     const count = String(this.state.counts.get(tab.id) ?? 0);
+    // A tab says which it is, and nothing of what goes on in it: a mark on every tab where
+    // something had stopped was one more thing asking to be looked at, and the board says it.
     const title = `${tab.name} (${count} terminal${count === "1" ? "" : "s"})`;
     item.root.classList.toggle("active", active);
     item.root.setAttribute("aria-selected", String(active));
     if (item.root.title !== title) item.root.title = title;
     item.root.style.setProperty("--tab-color", tab.color);
     if (item.name.textContent !== tab.name) item.name.textContent = tab.name;
-    if (item.count.textContent !== count) item.count.textContent = count;
-    item.alert.hidden = !this.state.alerts.has(tab.id);
   }
 
   /** Builds a tab's elements once; its handlers look the tab up when they run. */
   private createItem(id: string): TabItem {
     const name = el("span", { class: "tab-name" });
-    const count = el("span", { class: "tab-count" });
-    const alert = el("span", { class: "tab-alert", title: "A terminal here wants attention", hidden: "" }, ["●"]);
     const more = el("button", { class: "tab-more", title: "Tab options" }, ["⋯"]);
-    const root = el("div", { class: "tab", role: "tab", draggable: "true", "data-id": id }, [name, count, alert, more]);
+    const root = el("div", { class: "tab", role: "tab", draggable: "true", "data-id": id }, [name, more]);
     const current = () => this.state.tabs.find((tab) => tab.id === id);
 
     root.addEventListener("click", (event) => {
@@ -166,7 +167,7 @@ export class TabStrip {
         this.handlers.move(draggedTab, this.state.tabs.findIndex((tab) => tab.id === id));
       }
     });
-    return { root, name, count, alert, more };
+    return { root, name, more };
   }
 
   private startRename(id: string): void {
@@ -201,6 +202,12 @@ export class TabStrip {
     input.addEventListener("click", (event) => event.stopPropagation());
   }
 
+  /** The entries for the tab's terminals put away that no task names, under a line that says what they are. */
+  private putAway(id: string): Array<MenuItem | HTMLElement> {
+    const items = this.handlers.putAway(id);
+    return items.length === 0 ? [] : [el("div", { class: "menu-heading" }, ["Put away, named by no task:"]), ...items];
+  }
+
   private openMenu(tab: TabView, x: number, y: number): void {
     const swatches = el(
       "div",
@@ -220,6 +227,7 @@ export class TabStrip {
         { label: "Rename", action: () => this.startRename(tab.id) },
         swatches,
         { label: "Show board", action: () => this.handlers.showBoard(tab.id) },
+        ...this.putAway(tab.id),
         { label: "Open in new window", action: () => this.handlers.openInWindow(tab.id) },
         { label: "Delete tab…", action: () => this.handlers.remove(tab.id), disabled: this.state.tabs.length <= 1 },
       ],

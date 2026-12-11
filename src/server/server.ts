@@ -814,7 +814,9 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       const own = previous?.agent?.conversation;
       if (own) claimed.delete(own);
       try {
-        const revival = observe(session, previous, claimed, revivalDeps);
+        // Where the agent's own files do not say which conversation it is on, its hooks may: before
+        // the newest file in its directory is taken, which is another agent's as easily.
+        const revival = observe(session, previous, claimed, revivalDeps, hooks.get(session.id)?.conversation);
         // An agent dies a moment before its shell when the machine or the daemon goes down; a
         // note taken then must not forget it. Only a second note in a row without it drops it.
         if (previous?.agent && !revival.agent && !agentMissing.has(session.id)) {
@@ -1067,7 +1069,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     setLead: (name, id) => {
       const tab = findTab(name);
       const current = tab?.board;
-      if (!tab || !current) throw new BoardError(`“${name}” has no board; \`spectraweaver board set\` makes one`);
+      if (!tab || !current) throw new BoardError(`${JSON.stringify(name)} has no board; \`spectraweaver board set\` makes one`);
       if (!sessions.has(id)) throw new BoardError(`there is no terminal ${id} (\`spectraweaver ls\` lists them)`);
       if (meta.tabOf(id) !== tab.id) throw new BoardError(`terminal ${id} is not in tab ${JSON.stringify(tab.name)}: a board's lead is a terminal of its tab`);
       meta.setBoard(tab.id, { ...current, lead: id });
@@ -1079,7 +1081,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     updateTask: (name, id, patch, by) => {
       const tab = findTab(name);
       const current = tab?.board;
-      if (!tab || !current) throw new BoardError(`“${name}” has no board; \`spectraweaver board set\` makes one`);
+      if (!tab || !current) throw new BoardError(`${JSON.stringify(name)} has no board; \`spectraweaver board set\` makes one`);
       const tasks: Array<Record<string, unknown>> = current.tasks.map((task) => ({ ...task }));
       let task = tasks.find((candidate) => candidate.id === id);
       const added = !task;
@@ -1127,7 +1129,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
     removeTask: (name, id) => {
       const tab = findTab(name);
       const current = tab?.board;
-      if (!tab || !current) throw new BoardError(`“${name}” has no board`);
+      if (!tab || !current) throw new BoardError(`${JSON.stringify(name)} has no board`);
       if (!current.tasks.some((task) => task.id === id)) throw new BoardError(`there is no task "${id}" on the board`);
       const waiting = current.tasks.filter((task) => task.after?.includes(id)).map((task) => task.id);
       if (waiting.length > 0) {

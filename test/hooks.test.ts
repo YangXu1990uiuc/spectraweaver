@@ -5,7 +5,13 @@
 import { expect, test } from "bun:test";
 import { hookEvent, parseHookEvent } from "../src/common/hook-event.ts";
 import { AGENT_HOOKS, hookCommand, hooksIn, withHooks, withoutHooks } from "../src/hook-cli.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SessionInfo } from "../src/common/protocol.ts";
+import { Conversations } from "../src/server/conversations.ts";
 import { applyHook, type HookState, runningTool } from "../src/server/hooks.ts";
+import { observe } from "../src/server/revival.ts";
 
 const NOW = 1_800_000_000_000;
 
@@ -128,4 +134,35 @@ test("the entries are added to an agent's configuration beside what is there, an
   // A configuration that had no hooks has none afterwards, not an empty list of them.
   expect(withoutHooks(withHooks({ theme: "dark" }, "codex", command))).toEqual({ theme: "dark" });
   expect(Object.keys((withHooks({}, "codex", command) as { hooks: object }).hooks).sort()).toEqual([...AGENT_HOOKS.codex].sort());
+});
+
+test("a conversation is named by its file, which both agents hand their hooks", () => {
+  // The file's name is what the conversation is resumed by and found by; Codex's own id for the session need not be it.
+  const id = "019a0000-0000-7000-8000-00000000000a";
+  expect(hookEvent("codex", { hook_event_name: "Stop", session_id: "thr_abc", transcript_path: `/home/me/.codex/sessions/2026/12/11/rollout-2026-12-11T01-02-03-${id.toUpperCase()}.jsonl` })?.conversation).toBe(id);
+  expect(hookEvent("claude", { hook_event_name: "Stop", session_id: id, transcript_path: `/home/me/.claude/projects/-work/${id}.jsonl` })?.conversation).toBe(id);
+  // No path, or one that names none: the session's id stands in.
+  expect(hookEvent("codex", { hook_event_name: "Stop", session_id: "THR_abc" })?.conversation).toBe("thr_abc");
+  expect(hookEvent("claude", { hook_event_name: "Stop", session_id: "s1", transcript_path: "/tmp/notes.jsonl" })?.conversation).toBe("s1");
+});
+
+test("the conversation an agent named through its hooks is the one a restore resumes, not the newest file in its directory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sw-hooked-"));
+  try {
+    // A Codex whose rollout cannot be found open (another user's, a sandbox): its files do not say which conversation it is on.
+    const deps = {
+      foreground: () => ({ pid: 999_999_999, argv: ["codex", "--yolo"], isShell: false }),
+      processCwd: () => "/work",
+      conversations: new Conversations({ claude: dir, codex: dir }),
+      dirs: { claude: dir, codex: dir },
+    };
+    const session = { id: "s1", pid: 999_999_998, cwd: "/work", cols: 80, rows: 24 } as SessionInfo;
+    const id = "019a0000-0000-7000-8000-00000000000b";
+    expect(observe(session, undefined, new Set(), deps).agent).toEqual({ name: "codex", flags: ["--yolo"], pid: 999_999_999 });
+    expect(observe(session, undefined, new Set(), deps, id.toUpperCase()).agent?.conversation).toBe(id);
+    // What is no conversation's id is not taken for one.
+    expect(observe(session, undefined, new Set(), deps, "thr_abc").agent?.conversation).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

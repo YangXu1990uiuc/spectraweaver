@@ -55,7 +55,7 @@ describe("a pushed board", () => {
     expect(refused({ title: "x" })).toContain('no "tasks" list');
     expect(refused([{ title: "no id", status: "todo" }])).toContain('task 1: every task needs an "id"');
     expect(refused([{ id: "T9", status: "review" }])).toBe(
-      'task "T9": "status" must be one of todo, wip, done, blocked, not "review" (say more in "note", for example "waiting for review")',
+      'task "T9": "status" must be one of todo, wip, done, blocked, dropped, not "review" (say more in "note", for example "waiting for review")',
     );
     expect(refused([{ id: "A", status: "todo" }, { id: "A", status: "done" }])).toContain('task "A" appears twice');
     expect(refused([{ id: "A", status: "todo", after: ["Z"] }])).toContain('"after" names "Z", which is not a task');
@@ -235,22 +235,22 @@ describe("a task's terminal, live", () => {
     const agent = (activity: AgentStatus["activity"], extra: Partial<AgentStatus> = {}) =>
       view({ agent: { name: "claude", activity, ...extra } });
     // The terminal by its id: on a board it is named by its tasks, so its banner says nothing more.
-    expect(taskLive(wip, agent("working"), NOW)).toMatchObject({ terminal: "s1", text: "working", alarm: null });
+    expect(taskLive(wip, agent("working"), NOW)).toMatchObject({ terminal: "s1", text: "working" });
     expect(taskLive(wip, agent("idle", { since: NOW - 30_000 }), NOW)?.text).toBe("idle");
     expect(taskLive(wip, agent("idle", { since: NOW - 18 * 60_000 }), NOW)?.text).toBe("idle 18m");
-    expect(taskLive(wip, agent("waiting", { reason: "needs approval" }), NOW)).toMatchObject({ text: "needs approval", alarm: "amber" });
-    expect(taskLive(done, agent("stopped", { reason: "at capacity" }), NOW)).toMatchObject({ text: "⚠ at capacity", alarm: "red" });
-    expect(taskLive(wip, agent("working", { warning: "cyber flag" }), NOW)).toMatchObject({ text: "⚠ cyber flag", alarm: "red" });
+    expect(taskLive(wip, agent("waiting", { reason: "needs approval" }), NOW)).toMatchObject({ text: "needs approval" });
+    expect(taskLive(done, agent("stopped", { reason: "at capacity" }), NOW)).toMatchObject({ text: "stopped: at capacity" });
+    expect(taskLive(wip, agent("working", { warning: "cyber flag" }), NOW)).toMatchObject({ text: "cyber flag" });
   });
 
-  test("a task in progress with no one working on it is an alarm; any other task's closed terminal is not", () => {
-    expect(taskLive(wip, undefined, NOW)).toMatchObject({ terminal: "s1", text: "⚠ terminal closed", alarm: "red" });
-    expect(taskLive(done, undefined, NOW)).toMatchObject({ text: "closed", alarm: null });
+  test("a task in progress with no one working on it says so; any other task's closed terminal is only closed", () => {
+    expect(taskLive(wip, undefined, NOW)).toMatchObject({ terminal: "s1", text: "terminal closed" });
+    expect(taskLive(done, undefined, NOW)).toMatchObject({ text: "closed" });
     const exited = view({ exited: { code: 0, signal: null, at: NOW } });
-    expect(taskLive(wip, exited, NOW)?.alarm).toBe("red");
-    expect(taskLive(done, exited, NOW)?.alarm).toBeNull();
-    expect(taskLive(wip, view({ atPrompt: true }), NOW)).toMatchObject({ text: "⚠ not running", alarm: "red" });
-    expect(taskLive(wip, view({ atPrompt: false }), NOW)).toMatchObject({ text: "running", alarm: null });
+    expect(taskLive(wip, exited, NOW)?.text).toBe("terminal exited");
+    expect(taskLive(done, exited, NOW)?.text).toBe("exited");
+    expect(taskLive(wip, view({ atPrompt: true }), NOW)).toMatchObject({ text: "not running" });
+    expect(taskLive(wip, view({ atPrompt: false }), NOW)).toMatchObject({ text: "running" });
     expect(taskLive({ ...wip, session: undefined }, undefined, NOW)).toBeNull();
   });
 
@@ -269,8 +269,8 @@ test("a usage limit's badge says when it lifts, then that it has", () => {
   const now = Date.parse("2026-11-22T20:05:00-08:00");
   const resetsAt = now + 2 * 3_600_000;
   const limit: AgentStatus = { name: "claude", activity: "stopped", reason: "usage limit", resetsAt };
-  expect(agentLive("w1", limit, now).text).toBe(`⚠ usage limit · ${clockTime(resetsAt, now)}`);
-  expect(agentLive("w1", limit, resetsAt + 1000)).toMatchObject({ text: "⚠ usage limit · lifted", alarm: "red" });
+  expect(agentLive("w1", limit, now).text).toBe(`stopped: usage limit, until ${clockTime(resetsAt, now)}`);
+  expect(agentLive("w1", limit, resetsAt + 1000)).toMatchObject({ text: "stopped: usage limit, lifted" });
   // Another day names the day.
   expect(clockTime(now + 3 * 86_400_000, now)).toContain(new Date(now + 3 * 86_400_000).toLocaleDateString([], { weekday: "short" }));
 });
@@ -353,9 +353,9 @@ test("a question for the person is part of what a task says, and the overview pu
     "  T3 Login page: Keep the old page for a release?",
     "",
     "In progress, but their terminal is not working (nothing will go on with them unless someone acts):",
-    // In the board's own order: what will not go on at all first.
-    "  T4 Migration: terminal gone: closed",
+    // In the board's own order: the longest stopped first, those whose time is not known last.
     "  T2 Refresh API: terminal s1: claude idle 13h",
+    "  T4 Migration: terminal gone: closed",
     "",
     "Tasks:",
     "T1  done     Map the flow",

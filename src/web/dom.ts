@@ -48,6 +48,21 @@ export function saveSetting(key: string, value: string): void {
   }
 }
 
+/**
+ * Drops the preferences kept under `prefix` for ids that are gone (`kept` says which are still
+ * there): a terminal's text size or a tab's board zoom stayed for every one there ever was.
+ */
+export function forgetSettings(prefix: string, kept: (id: string) => boolean): void {
+  try {
+    const start = `${STORAGE_PREFIX}${prefix}`;
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(start) && !kept(key.slice(start.length))) localStorage.removeItem(key);
+    }
+  } catch {
+    // Storage unavailable: nothing was kept.
+  }
+}
+
 /** "just now", "5 min ago", "3 h ago", "yesterday", or the date. */
 export function ago(at: number, now = Date.now()): string {
   const minutes = Math.round((now - at) / 60_000);

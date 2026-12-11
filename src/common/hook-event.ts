@@ -66,6 +66,22 @@ function toolWhat(input: unknown): string | undefined {
   return why && what ? `${why} · ${what}`.slice(0, WHAT_MAX) : (what ?? why);
 }
 
+const UUIDS = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+/**
+ * The conversation an event is of, as its file is named: both agents name the file after it
+ * (`<id>.jsonl`, `rollout-<time>-<id>.jsonl`) and hand the hook its path, and that id is the one
+ * the conversation is resumed by and its file found by. The `session_id` they also give is the
+ * same for Claude Code; where there is no path, it stands in.
+ */
+function conversationOf(fields: Record<string, unknown>): string | undefined {
+  const path = typeof fields.transcript_path === "string" ? fields.transcript_path : "";
+  const named = path.slice(path.lastIndexOf("/") + 1).match(UUIDS)?.at(-1);
+  if (named) return named.toLowerCase();
+  const said = typeof fields.session_id === "string" ? fields.session_id.trim() : "";
+  return said ? said.slice(0, 200).toLowerCase() : undefined;
+}
+
 /** The event to send for what an agent handed its hook; null for an event the server has no use for. */
 export function hookEvent(agent: HookAgent, payload: unknown): HookEvent | null {
   if (typeof payload !== "object" || payload === null) return null;
@@ -74,8 +90,8 @@ export function hookEvent(agent: HookAgent, payload: unknown): HookEvent | null 
   if (typeof name !== "string" || !(HOOK_EVENTS as readonly string[]).includes(name)) return null;
   const event: HookEvent = { agent, name: name as HookName };
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
-  const conversation = text(fields.session_id);
-  if (conversation) event.conversation = conversation.slice(0, 200);
+  const conversation = conversationOf(fields);
+  if (conversation) event.conversation = conversation;
   // A switch names the model it went to; other events, the one in use.
   const model = text(name === "PostModelSwitch" ? fields.to_model : fields.model);
   if (model) event.model = model.slice(0, 100);

@@ -272,9 +272,13 @@ export interface TabView {
 /** Which way a board's graph runs: "down", layers as rows; "right", layers as columns. */
 export type BoardDirection = "down" | "right";
 
-/** What the agent coordinating a tab says about one task; SpectraWeaver only shows it. */
-export type TaskStatus = "todo" | "wip" | "done" | "blocked";
-export const TASK_STATUSES: readonly TaskStatus[] = ["todo", "wip", "done", "blocked"];
+/**
+ * What the agent coordinating a tab says about one task. "dropped" is a direction given up: not
+ * done, and not to be done; it was removed (and its record with it), left as it was (and looked
+ * open for ever), or called done (which it was not).
+ */
+export type TaskStatus = "todo" | "wip" | "done" | "blocked" | "dropped";
+export const TASK_STATUSES: readonly TaskStatus[] = ["todo", "wip", "done", "blocked", "dropped"];
 
 export interface BoardTask {
   id: string;

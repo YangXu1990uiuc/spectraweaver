@@ -20,9 +20,8 @@ import {
 import { boardName } from "../common/board-terminals.ts";
 import { everyText } from "../common/every.ts";
 import { agentLive } from "./board-live.ts";
-import { boardAlarms } from "../common/attention.ts";
 import { BoardWindow, DEFAULT_BOARD_FRAME } from "./board-view.ts";
-import { adoptFormerSettings, el, type Grid, loadSetting, parseGrid, randomId, saveSetting, writeClipboard } from "./dom.ts";
+import { adoptFormerSettings, el, forgetSettings, type Grid, loadSetting, parseGrid, randomId, saveSetting, writeClipboard } from "./dom.ts";
 import { detectPlatform } from "./keymap.ts";
 import { createSettingsDialog, ensureLogin } from "./login.ts";
 import { type MenuEntry, openMenu } from "./menu.ts";
@@ -60,13 +59,6 @@ const sessions = new Map<string, SessionView>();
 let lost: LostSession[] = [];
 let tabs: TabView[] = [];
 const tiles = new Map<string, Tile>();
-/** Sessions that rang the bell since this browser last looked at them. */
-const belled = new Set<string>();
-
-/** Its agent stopped, warns, or waits for an answer: someone has to look. */
-function needsSomeone(session: SessionView): boolean {
-  return session.agent !== undefined && agentLive("", session.agent, 0).alarm !== null;
-}
 let socket: WebSocket | null = null;
 let connected = false;
 let daemonUp = false;
@@ -169,6 +161,21 @@ const tabStrip = new TabStrip({
   move: (id, index) => send({ t: "tab-move", id, index }),
   openInWindow: (id) => window.open(`${location.pathname}#t=${id}`, "_blank"),
   showBoard: (id) => openBoard(id),
+  putAway: (id) => {
+    const board = boardOf(id);
+    if (!board) return [];
+    const named = new Set([board.lead, ...board.tasks.map((task) => task.session)]);
+    const now = Date.now();
+    return [...sessions.values()]
+      .filter((session) => session.tab === id && session.hidden && !named.has(session.id))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((session) => ({
+        label: `${session.id} ${session.banner || session.title || ""}`.trim(),
+        color: session.color,
+        note: session.exited ? "exited" : session.agent ? agentLive("", session.agent, now).text : undefined,
+        action: () => showTerminal(session.id),
+      }));
+  },
   moveSession: (sessionId, tabId) => send({ t: "session-move", session: sessionId, tab: tabId }),
 });
 
@@ -383,9 +390,14 @@ function boardOf(tabId: string): Board | undefined {
   return tabs.find((tab) => tab.id === tabId)?.board;
 }
 
-/** Whether a terminal is the lead that keeps a board: its window stays out, without ×. */
+/**
+ * Whether a terminal is the lead that keeps its tab's board: its window stays out, without ×.
+ * In its own tab only: a lead dragged to another tab is a terminal like any other there, and had
+ * neither × nor "Put away".
+ */
 function isLead(sessionId: string): boolean {
-  return tabs.some((tab) => tab.board?.lead === sessionId);
+  const session = sessions.get(sessionId);
+  return session !== undefined && boardOf(session.tab)?.lead === sessionId;
 }
 
 /** Puts a terminal's window away (in a tab with a board); one shown alone goes back to its tab. */
@@ -650,14 +662,13 @@ function showRoundTrip(): void {
 let shownIcon = "";
 
 /**
- * Browser-tab title and icon show the workspace, so several open windows are easy to tell apart;
- * `waiting` counts what needs someone, in every tab.
+ * Browser-tab title and icon show the workspace, so several open windows are easy to tell apart.
+ * Nothing in them counts what has stopped: the board says that, where it is looked for.
  */
-function updateWindowIdentity(tab: TabView | null, waiting: number): void {
-  document.title = `${waiting > 0 ? `(${waiting}) ` : ""}${tab ? `${tab.name} · ` : ""}SpectraWeaver`;
+function updateWindowIdentity(tab: TabView | null): void {
+  document.title = `${tab ? `${tab.name} · ` : ""}SpectraWeaver`;
   const color = tab?.color ?? "#3794ff";
-  const dot = waiting > 0 ? '<circle cx="12" cy="4" r="3.5" fill="#cca700" stroke="#1f1f1f" stroke-width="1"/>' : "";
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="2" width="14" height="12" rx="3" fill="${color}"/><path d="M4 6l2.5 2L4 10M8 10h4" stroke="#1f1f1f" stroke-width="1.5" fill="none"/>${dot}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="2" width="14" height="12" rx="3" fill="${color}"/><path d="M4 6l2.5 2L4 10M8 10h4" stroke="#1f1f1f" stroke-width="1.5" fill="none"/></svg>`;
   if (svg === shownIcon) return;
   shownIcon = svg;
   favicon.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
@@ -710,7 +721,6 @@ class Tile {
     this.body = el("div", { class: "tile-body" });
     const header = el("div", { class: "tile-header" }, [
       grip,
-      el("span", { class: "bell-dot", title: "Wants attention" }, ["●"]),
       this.idChip,
       this.banner,
       this.boardLabel,
@@ -818,7 +828,6 @@ class Tile {
       onFocusChange: (focused) => {
         if (focused) lastFocused = this.session.id;
         this.root.classList.toggle("focused", focused);
-        if (focused && belled.delete(this.session.id)) render();
       },
       notify: toast,
       upload: (files) => void uploadInto(this.session.id, files),
@@ -914,7 +923,6 @@ class Tile {
             ? "Double-click its task on the board to bring it back."
             : "The board lists it (“off the board”) to bring it back."
         }\nRight-click the header to terminate it.`;
-    this.root.classList.toggle("bell", belled.has(session.id));
     this.showAgent(session.agent);
   }
 
@@ -924,8 +932,6 @@ class Tile {
     badge.hidden = !agent;
     // The same words as on the board, without the idle time, which a window does not keep up to date.
     const live = agent ? agentLive("", agent, Date.now(), false) : null;
-    this.root.classList.toggle("alarm", live?.alarm === "red");
-    this.root.classList.toggle("asking", live?.alarm === "amber");
     if (!agent || !live) return;
     if (badge.textContent !== live.text) badge.textContent = live.text;
     badge.className = `badge agent ${live.kind}`;
@@ -1069,35 +1075,17 @@ function render(): void {
  */
 function renderStatus(): void {
   const view = currentView();
-  const now = Date.now();
   const counts = new Map<string, number>();
-  const alerts = new Set<string>();
-  let waiting = 0;
-  for (const session of sessions.values()) {
-    counts.set(session.tab, (counts.get(session.tab) ?? 0) + 1);
-    if (belled.has(session.id) || needsSomeone(session)) {
-      alerts.add(session.tab);
-      waiting++;
-    }
-  }
-  for (const tab of tabs) {
-    // A task that asks the person something needs them as a waiting agent does.
-    const { unshown, asks } = boardAlarms(tab, sessions, now);
-    if (unshown + asks > 0) alerts.add(tab.id);
-    waiting += unshown + asks;
-  }
-  tabStrip.render({ tabs, activeId: view.tab?.id ?? null, counts, alerts });
+  for (const session of sessions.values()) counts.set(session.tab, (counts.get(session.tab) ?? 0) + 1);
+  tabStrip.render({ tabs, activeId: view.tab?.id ?? null, counts });
   if (board && view.tab && boardTab === view.tab.id) board.update(view.tab, sessions);
-  updateWindowIdentity(view.tab, waiting);
+  updateWindowIdentity(view.tab);
 }
 
-// Times on the board ("3 min ago", "idle 12m") move on, and with them what needs someone: an
-// agent idle on a task in progress counts after a minute, by the clock and with no message from
-// the server, so the tabs' marks and the title are counted again too.
-setInterval(() => {
-  board?.refresh();
-  renderStatus();
-}, 30_000);
+// Times on the board ("3 min ago", "idle 12m") move on, and with them which tasks are not moving:
+// an agent idle on a task in progress counts after a minute, by the clock and with no message
+// from the server.
+setInterval(() => board?.refresh(), 30_000);
 
 // ---- connection ------------------------------------------------------------------------
 
@@ -1113,18 +1101,18 @@ function onServerMessage(message: ServerMessage): void {
       return;
     case "tabs":
       tabs = message.tabs;
+      // What this browser kept for a tab (its board's zoom, whether old done tasks show) goes with the tab.
+      for (const kept of ["boardZoom.", "boardDone."]) forgetSettings(kept, (id) => tabs.some((tab) => tab.id === id));
       render();
       return;
     case "sessions":
       sessions.clear();
       for (const session of message.sessions) sessions.set(session.id, session);
-      for (const id of belled) if (!sessions.has(id)) belled.delete(id);
       render();
       return;
     case "session": {
       const previous = sessions.get(message.session.id);
       sessions.set(message.session.id, message.session);
-      if (message.session.hidden) belled.delete(message.session.id); // put away: no window left to mark
       // Agents retitle their terminals many times a second: unless the session changed tabs, was
       // put away or came out, or its window moved (which can move the unplaced windows too), only
       // its own tile, and what follows its state, need updating.
@@ -1142,7 +1130,7 @@ function onServerMessage(message: ServerMessage): void {
     }
     case "removed":
       sessions.delete(message.session);
-      belled.delete(message.session);
+      forgetSettings("zoom.", (id) => id !== message.session); // its text size, kept by this browser
       render();
       return;
     case "snapshot":
@@ -1154,18 +1142,10 @@ function onServerMessage(message: ServerMessage): void {
     case "resume":
       tiles.get(message.session)?.terminal?.applyResume(message.offset, message.gen);
       return;
-    case "bell": {
-      // Notifications arrive as bells too, often: a terminal already marked needs nothing more.
-      if (tiles.get(message.session)?.terminal?.hasFocus || belled.has(message.session)) return;
-      // A bell marks its window until that is looked at. A terminal put away has none: its bell
-      // marked the tab with nothing to point at, until someone opened that terminal by chance.
-      const session = sessions.get(message.session);
-      if (!session || session.hidden) return;
-      belled.add(message.session);
-      tiles.get(message.session)?.update(session);
-      renderStatus();
+    case "bell":
+      // A terminal that rings marks nothing: a mark on its window and its tab was one more thing
+      // asking to be looked at, and what an agent needs shows where its state does.
       return;
-    }
     case "lost":
       lost = message.sessions;
       restoreDialog.setLost(lost);

@@ -7,6 +7,7 @@
 // start it; an alarm it set once keeps coming whatever it forgets.
 
 import { everyText } from "../common/every.ts";
+import { over } from "../common/board-terminals.ts";
 import type { Alarm, AgentStatus, Board } from "../common/protocol.ts";
 
 export const ALARM_MIN_MS = 60_000;
@@ -48,10 +49,10 @@ export function alarmLine(alarm: Alarm): string {
 }
 
 /**
- * A board with nothing left to look after: it has tasks, all of them done, and no question open.
+ * A board with nothing left to look after: it has tasks, all of them done or dropped, and no question open.
  * Its lead's alarm rests meanwhile: a reminder to patrol finished work is a turn spent on nothing,
  * every half hour for as long as the terminal stays open.
  */
 export function boardAtRest(board: Board | undefined): boolean {
-  return board !== undefined && board.tasks.length > 0 && board.tasks.every((task) => task.status === "done" && !task.ask);
+  return board !== undefined && board.tasks.length > 0 && board.tasks.every((task) => over(task) && !task.ask);
 }
