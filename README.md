@@ -139,7 +139,8 @@ SpectraWeaver uses no file locks and no SQLite, the usual sources of NFS trouble
 |---|---|
 | `spectraweaver up [--port N] [--allow-host NAME]` | Start the daemon and the server in the background; later runs remember the options. (`--host ADDR --allow-remote` listens beyond localhost; read [SECURITY.md](SECURITY.md) first.) |
 | `spectraweaver down [--all [--force]]` | Stop the server. `--all` also stops the daemon, which ends every session; run inside a SpectraWeaver terminal it is refused without `--force`, as an agent may be the one running it. |
-| `spectraweaver status` | Show what is running, and whether it starts at boot. |
+| `spectraweaver status` | Show what is running, from which copy of the code (`v0.1.0+184d712`: the version and its commit), and whether it starts at boot. It says when the daemon or the server runs older code than the commands do, and what picking that up costs. |
+| `spectraweaver version` | This copy's version and commit. |
 | `spectraweaver autostart [on \| off]` | Start SpectraWeaver when this host boots (a crontab `@reboot` line), or stop doing so. |
 | `spectraweaver passwd [--clear]` | Set (or remove) the password for signing in from the browser. |
 | `spectraweaver token [--rotate]` | Print the login token and link; `--rotate` replaces the token and signs out every browser. |
@@ -181,6 +182,8 @@ spectraweaver down && spectraweaver up
 ```
 
 Then reload the page. This restarts only the web server, which picks up the new UI and server code; sessions keep running. The daemon is replaced only by `spectraweaver down --all`, which ends every session; afterwards **↻ Restore** opens them again, resuming their agents' conversations, but programs other than Claude Code and Codex start over.
+
+The commands themselves run the new code as soon as it is pulled. `spectraweaver status` says whether what is still running does: each part shows the version and commit it was started from, and the server or the daemon is said to run older code only when files it is made of have changed since. Most updates change nothing of the daemon's. Each release's notes say what to do after upgrading to it: see [Releases](https://github.com/YangXu1990uiuc/spectraweaver/releases).
 
 ## How it works
 

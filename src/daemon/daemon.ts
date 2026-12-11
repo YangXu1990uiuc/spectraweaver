@@ -22,6 +22,7 @@ import {
   SIZE_LIMITS,
 } from "../common/protocol.ts";
 import { QueuedWriter } from "../common/socket.ts";
+import { BUILD } from "../common/build.ts";
 import { VERSION } from "../common/version.ts";
 import { Session, type Subscriber } from "./session.ts";
 
@@ -237,6 +238,7 @@ class Connection implements Subscriber {
         const hello: HelloResult = {
           protocol: PROTOCOL_VERSION,
           version: VERSION,
+          build: BUILD,
           pid: process.pid,
           features: [...DAEMON_FEATURES],
           instance: this.context.instance,

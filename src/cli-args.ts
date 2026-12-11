@@ -20,7 +20,10 @@ Usage:
                         stop the server; --all also stops the daemon, ending every session
                         (refused from inside a SpectraWeaver terminal without --force: it is
                         the person's to decide)
-  spectraweaver status    show what is running
+  spectraweaver status    show what is running, and from which copy of the code ("v0.1.0+184d712":
+                        the version and its commit); it says when the daemon or the server
+                        runs older code than these commands, and what picking it up costs
+  spectraweaver version   this copy's version and commit
   spectraweaver autostart [on | off]
                         start SpectraWeaver when this host boots (a crontab @reboot line);
                         without on or off, say whether it does

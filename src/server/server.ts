@@ -26,6 +26,7 @@ import {
   TAB_COLORS,
   type TabView,
 } from "../common/protocol.ts";
+import { BUILD } from "../common/build.ts";
 import { VERSION } from "../common/version.ts";
 import { ALARM_AFTER_TYPING_MS, alarmDue, alarmLine, boardAtRest, parseAlarm } from "./alarm.ts";
 import { applyHook, type HookState } from "./hooks.ts";
@@ -1249,7 +1250,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       // Host-checked like everything else, so a page on a rebound DNS name cannot read who runs it.
       "/api/health": (request) =>
         guard.check(request, false)
-          ? Response.json({ ok: true, version: VERSION, uid: process.getuid?.() ?? null, pid: process.pid })
+          ? Response.json({ ok: true, version: VERSION, build: BUILD, uid: process.getuid?.() ?? null, pid: process.pid })
           : new Response("forbidden", { status: 403 }),
       "/api/login-info": (request) =>
         guard.check(request, false)

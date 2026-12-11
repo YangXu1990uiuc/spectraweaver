@@ -9,6 +9,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BUILD } from "../src/common/build.ts";
 import type { AgentActivity, AgentStatus, Board, SessionView, TabView } from "../src/common/protocol.ts";
 import { agentText, STALL_SETTLE_MS, stoppedWorking } from "../src/control.ts";
 import { type DaemonHandle, startDaemon } from "../src/daemon/daemon.ts";
@@ -245,6 +246,25 @@ test("terminals opened from the command line land in their tab, and their agents
   await cli("close", id);
   await eventually(() => session(id), (found) => found === undefined, "the terminal closed");
 }, 90_000);
+
+test("status says which copy each part runs, and when the server runs older code than the commands", async () => {
+  // The daemon of these tests was started from this very code: nothing to say of it.
+  const now = await cli("status");
+  expect(now).toMatch(new RegExp(`^daemon  running  pid \\d+  v${BUILD.replace(/[.+]/g, "\\$&")}  \\d+ session\\(s\\)$`, "m"));
+  expect(now).toContain(`this    v${BUILD}  (the code these commands run)`);
+  expect(now).not.toContain("the daemon");
+  // Its server says nothing of where it started from (one from before builds named a commit): that is said, and what to do.
+  expect(now).toMatch(/^server  running  pid \d+  v\?  http/m);
+  expect(now).toContain("note:   the server was started from an earlier version, not from the code these commands run");
+  expect(now).toContain("`spectraweaver down && spectraweaver up` picks it up, and ends no terminal");
+  // One started from this code: nothing to say.
+  const state = JSON.parse(readFileSync(temp.paths.serverStateFile, "utf8")) as object;
+  writeFileSync(temp.paths.serverStateFile, JSON.stringify({ ...state, build: BUILD }));
+  const same = await cli("status");
+  expect(same).toContain(`v${BUILD}  http`);
+  expect(same).not.toContain("note:");
+  expect((await cli("version")).trim()).toBe(BUILD);
+});
 
 test("an agent's state in words says what is not the agent's own word", () => {
   const now = 1_800_000_000_000;
