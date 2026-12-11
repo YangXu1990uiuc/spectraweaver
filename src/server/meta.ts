@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import { writeFileAtomic } from "../common/files.ts";
 import type { Revival } from "./revival.ts";
 import {
@@ -57,7 +57,8 @@ export class MetaStore {
 
   constructor(
     private readonly file: string,
-    private readonly onSaveError: (error: Error) => void = () => {},
+    /** Told what went wrong with the file (it could not be read, or saved), for the log. */
+    private readonly onProblem: (message: string) => void = () => {},
   ) {
     if (!existsSync(file)) return;
     try {
@@ -78,8 +79,16 @@ export class MetaStore {
         daemon: typeof parsed.daemon === "string" ? parsed.daemon : undefined,
         agentFlags: parsed.agentFlags ?? {},
       };
-    } catch {
-      // A corrupt file only loses banners and tabs; start fresh.
+    } catch (error) {
+      // The file holds the boards, the alarms and what restores each terminal: one that does not
+      // parse is moved aside, not written over by the next save, and whoever starts the server is told.
+      const aside = `${file}.unreadable-${Date.now()}`;
+      try {
+        renameSync(file, aside);
+        this.onProblem(`${file} could not be read (${(error as Error).message}); it was kept as ${aside}, and the tabs start empty`);
+      } catch {
+        this.onProblem(`${file} could not be read (${(error as Error).message}) and could not be moved aside`);
+      }
     }
   }
 
@@ -154,10 +163,33 @@ export class MetaStore {
     }
   }
 
-  /** Gives a restored terminal the tab, colour, banner and window of the lost one, which goes. */
-  adopt(sessionId: string, lostId: string): void {
+  /**
+   * Gives a restored terminal the tab, colour, banner and window of the lost one, which goes, and
+   * its place on the boards, which name terminals by id: as their lead, as the terminal of its
+   * tasks, as whoever asked or changed something. Without that every task in progress read
+   * "terminal closed" after a reboot, and the lead's questions were nobody's. True if a board
+   * changed.
+   */
+  adopt(sessionId: string, lostId: string): boolean {
     const lost = this.data.sessions[lostId];
-    if (!lost) return;
+    if (!lost) return false;
+    let onBoard = false;
+    for (const tab of this.data.tabs) {
+      const board = tab.board;
+      if (!board) continue;
+      const tasks = board.tasks.map((task) => {
+        if (task.session !== lostId && task.askBy !== lostId && task.updatedBy !== lostId) return task;
+        onBoard = true;
+        return {
+          ...task,
+          ...(task.session === lostId ? { session: sessionId } : {}),
+          ...(task.askBy === lostId ? { askBy: sessionId } : {}),
+          ...(task.updatedBy === lostId ? { updatedBy: sessionId } : {}),
+        };
+      });
+      if (board.lead === lostId) onBoard = true;
+      if (onBoard) tab.board = { ...board, tasks, ...(board.lead === lostId ? { lead: sessionId } : {}) };
+    }
     this.patchSession(sessionId, {
       tab: lost.tab,
       color: lost.color,
@@ -168,6 +200,7 @@ export class MetaStore {
       alarm: lost.alarm && { ...lost.alarm, setAt: Date.now(), firedAt: undefined },
     });
     this.forget(lostId);
+    return onBoard;
   }
 
   agentFlags(): Record<string, string> {
@@ -362,7 +395,7 @@ export class MetaStore {
     try {
       this.flush();
     } catch (error) {
-      this.onSaveError(error as Error);
+      this.onProblem(`saving ${this.file} failed: ${(error as Error).message}`);
     }
   }
 

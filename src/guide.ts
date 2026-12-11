@@ -55,8 +55,9 @@ The board
       when you mean to.
   Have workers mark their own tasks.
       board update ID --status done --note "one line", from the worker's terminal. Then
-      wait --board wakes you when one does and says which, and board show --since 30m shows
-      what changed while you were away.
+      wait --board wakes you when one does and says which. It remembers what you last saw:
+      what changed, and who stopped, while you were busy with the last wake-up is told at
+      the start of your next wait, so nothing is lost between two waits.
   Keep the person's decisions on the board.
       A question only the person can answer goes on its task:
         spectraweaver board update T7 --ask "Download the 27B checkpoint (54 GB)?"
@@ -83,6 +84,7 @@ Waking up
       Whenever you have sat idle that long, a reminder to patrol is typed into your
       terminal, for ever, whatever you forget: it does not depend on your starting anything
       before you end a turn. It is the backstop; the wait below is what wakes you in time.
+      It rests while every task on your board is done, and comes again once one is not.
   Something must wake you.
       An agent that has gone idle wakes only when told to, and so do you. Before you end a
       turn with work still out, start \`spectraweaver wait --board\` with your own background
@@ -110,7 +112,8 @@ Waking up
   After your context is cut, look before you act.
       spectraweaver board status prints what waits for the person, the tasks whose terminal
       stopped, and every task with its note and its terminal's state. Read that and your
-      own log before anything else.
+      own log before anything else. If it says the board's lead is closed (you were started
+      again in a new terminal), take the board over: spectraweaver board lead --take.
 
 Jobs
   Stop a job by its pid, never by a pattern.

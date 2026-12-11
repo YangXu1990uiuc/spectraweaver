@@ -31,6 +31,8 @@ export interface BoardResult {
   tab: TabView;
   /** Things worth fixing that did not stop the board, such as a task naming a terminal that does not exist. */
   warnings: string[];
+  /** `updateTask` added the task: the board had none with that id. */
+  added?: boolean;
 }
 
 export interface Control {
@@ -49,9 +51,12 @@ export interface Control {
   setBoard(tab: string, board: unknown, lead?: string, force?: boolean): BoardResult;
   /** Removes a tab's board; null if no tab has that name or id. */
   clearBoard(tab: string): TabView | null;
+  /** Makes a terminal of the tab its board's lead; throws BoardError if there is no board or no such terminal there. */
+  setLead(tab: string, id: string): BoardResult;
   /**
-   * Changes one task of a tab's board (null or "" removes a field), or adds it when the board has
-   * no task with that id; throws BoardError if there is no board or the result is not valid.
+   * Changes one task of a tab's board (null or "" removes a field), or adds it, given a title and
+   * a status, when the board has no task with that id; throws BoardError if there is no board or
+   * the result is not valid.
    */
   updateTask(tab: string, id: string, patch: Record<string, unknown>, by?: string): BoardResult;
   /** Removes one task of a tab's board; throws BoardError if there is none, or another task waits for it. */
@@ -171,6 +176,23 @@ export function controlRoutes(control: Control, token: () => string | null, host
         const name = tabParam(request);
         const tab = name ? control.clearBoard(name) : null;
         return tab ? Response.json({ tab }) : noTab(name);
+      },
+    },
+    // Who keeps the board: ?tab=NAME, the terminal in the body's "lead".
+    "/api/v1/board/lead": {
+      PUT: async (request: Request) => {
+        const refused = authorized(request);
+        if (refused) return refused;
+        const name = tabParam(request);
+        const input = await body(request);
+        const lead = string(input.lead);
+        if (!name || !lead) return new Response("say which tab and which terminal", { status: 400 });
+        try {
+          return Response.json(control.setLead(name, lead));
+        } catch (error) {
+          if (error instanceof BoardError) return new Response(`the lead was not changed: ${error.message}`, { status: 400 });
+          throw error;
+        }
       },
     },
     // One task: ?tab=NAME&id=T3, the fields to change in the body's "patch".

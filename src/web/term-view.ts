@@ -8,7 +8,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import { type ClientMessage, type SessionView, type Snapshot, THEME } from "../common/protocol.ts";
-import { loadSetting, saveSetting } from "./dom.ts";
+import { loadSetting, saveSetting, writeClipboard } from "./dom.ts";
 import { installKeymap, type Platform } from "./keymap.ts";
 import { suppressQueryReplies } from "./queries.ts";
 import type { ResizeTarget } from "./resize-dialog.ts";
@@ -41,37 +41,6 @@ export interface TermViewOptions {
   notify(message: string): void;
   /** Files pasted without text (a screenshot): uploaded, and their paths typed in. */
   upload(files: File[]): void;
-}
-
-/**
- * Puts text a program sent with OSC 52 on the clipboard: Claude Code and Codex copy this
- * way what you select with the mouse inside them. navigator.clipboard exists only on HTTPS
- * and localhost. Elsewhere, a copy command still works shortly after a key press or click,
- * which is when programs answer one (Ctrl+C after selecting, or releasing the mouse).
- */
-async function writeClipboard(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // For example, the page lost focus; try the copy command.
-    }
-  }
-  let copied = false;
-  const onCopy = (event: ClipboardEvent) => {
-    event.clipboardData?.setData("text/plain", text);
-    event.preventDefault();
-    event.stopImmediatePropagation(); // before xterm.js copies its own (empty) selection
-    copied = true;
-  };
-  window.addEventListener("copy", onCopy, { capture: true });
-  try {
-    document.execCommand("copy");
-  } finally {
-    window.removeEventListener("copy", onCopy, { capture: true });
-  }
-  return copied;
 }
 
 function openLink(uri: string): void {

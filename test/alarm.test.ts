@@ -4,8 +4,8 @@
 
 import { expect, test } from "bun:test";
 import { everyText } from "../src/common/every.ts";
-import type { AgentStatus, Alarm } from "../src/common/protocol.ts";
-import { ALARM_DEFAULT_TEXT, AlarmError, alarmDue, alarmLine, parseAlarm } from "../src/server/alarm.ts";
+import type { AgentStatus, Alarm, Board } from "../src/common/protocol.ts";
+import { ALARM_DEFAULT_TEXT, AlarmError, alarmDue, alarmLine, boardAtRest, parseAlarm } from "../src/server/alarm.ts";
 
 const MIN = 60_000;
 
@@ -33,4 +33,20 @@ test("an alarm is due once the agent has sat idle for its time, counted from the
   // Not while it works, has a dialog open, or stopped on an error; nor in a terminal without an agent.
   for (const activity of ["working", "waiting", "stopped", "unknown"] as const) expect(alarmDue(alarm, { name: "claude", activity })).toBeUndefined();
   expect(alarmDue(alarm, undefined)).toBeUndefined();
+});
+
+test("a lead's alarm rests while its board has nothing left to look after", () => {
+  const board = (...tasks: Array<Partial<Board["tasks"][number]>>): Board => ({
+    updatedAt: 1,
+    tasks: tasks.map((task, index) => ({ id: `T${index + 1}`, title: "t", status: "done", ...task })),
+  });
+  expect(boardAtRest(board({}, {}))).toBe(true);
+  // Anything not done, to do too (the lead is to start it), or a question still open: there is work.
+  expect(boardAtRest(board({}, { status: "wip" }))).toBe(false);
+  expect(boardAtRest(board({}, { status: "todo" }))).toBe(false);
+  expect(boardAtRest(board({}, { status: "blocked" }))).toBe(false);
+  expect(boardAtRest(board({}, { ask: "ship it?" }))).toBe(false);
+  // No board, or one without tasks yet: the alarm was set for something else.
+  expect(boardAtRest(undefined)).toBe(false);
+  expect(boardAtRest(board())).toBe(false);
 });

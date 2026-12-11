@@ -22,7 +22,7 @@ import { everyText } from "../common/every.ts";
 import { agentLive } from "./board-live.ts";
 import { boardAlarms } from "./board-attention.ts";
 import { BoardWindow, DEFAULT_BOARD_FRAME } from "./board-view.ts";
-import { adoptFormerSettings, el, type Grid, loadSetting, parseGrid, randomId, saveSetting } from "./dom.ts";
+import { adoptFormerSettings, el, type Grid, loadSetting, parseGrid, randomId, saveSetting, writeClipboard } from "./dom.ts";
 import { detectPlatform } from "./keymap.ts";
 import { createSettingsDialog, ensureLogin } from "./login.ts";
 import { type MenuEntry, openMenu } from "./menu.ts";
@@ -512,11 +512,9 @@ let board: BoardWindow | null = null;
 let boardTab: string | null = null;
 
 function copyText(text: string): void {
-  navigator.clipboard
-    ?.writeText(text)
-    .then(() => toast("Copied."))
-    .catch(() => toast("Copying needs HTTPS or localhost; the text is selected, press Ctrl+C."));
-  if (!navigator.clipboard) toast("Copying needs HTTPS or localhost; the text is selected, press Ctrl+C.");
+  // Over plain HTTP too (the copy command, within the click that asked): what it said then,
+  // "the text is selected, press Ctrl+C", was not so.
+  void writeClipboard(text).then((copied) => toast(copied ? "Copied." : `The browser did not allow copying. It is: ${text}`));
 }
 
 /** What the tabs' marks and the board show of a terminal (titles change too often to redraw them for). */
@@ -1089,8 +1087,13 @@ function renderStatus(): void {
   updateWindowIdentity(view.tab, waiting);
 }
 
-// Times on the board ("3 min ago", "idle 12m") move on.
-setInterval(() => board?.refresh(), 30_000);
+// Times on the board ("3 min ago", "idle 12m") move on, and with them what needs someone: an
+// agent idle on a task in progress counts after a minute, by the clock and with no message from
+// the server, so the tabs' marks and the title are counted again too.
+setInterval(() => {
+  board?.refresh();
+  renderStatus();
+}, 30_000);
 
 // ---- connection ------------------------------------------------------------------------
 
@@ -1117,6 +1120,7 @@ function onServerMessage(message: ServerMessage): void {
     case "session": {
       const previous = sessions.get(message.session.id);
       sessions.set(message.session.id, message.session);
+      if (message.session.hidden) belled.delete(message.session.id); // put away: no window left to mark
       // Agents retitle their terminals many times a second: unless the session changed tabs, was
       // put away or came out, or its window moved (which can move the unplaced windows too), only
       // its own tile, and what follows its state, need updating.
@@ -1149,9 +1153,12 @@ function onServerMessage(message: ServerMessage): void {
     case "bell": {
       // Notifications arrive as bells too, often: a terminal already marked needs nothing more.
       if (tiles.get(message.session)?.terminal?.hasFocus || belled.has(message.session)) return;
-      belled.add(message.session);
+      // A bell marks its window until that is looked at. A terminal put away has none: its bell
+      // marked the tab with nothing to point at, until someone opened that terminal by chance.
       const session = sessions.get(message.session);
-      if (session) tiles.get(message.session)?.update(session);
+      if (!session || session.hidden) return;
+      belled.add(message.session);
+      tiles.get(message.session)?.update(session);
       renderStatus();
       return;
     }

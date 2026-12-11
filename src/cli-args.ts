@@ -7,7 +7,7 @@
 import { VERSION } from "./common/version.ts";
 
 export const FIRST_PORT = 7777;
-const BOOLEAN_FLAGS = new Set(["all", "clear", "rotate", "reset", "allow-remote", "json", "no-enter", "show", "changed", "reply", "board", "force", "close-terminal"]);
+const BOOLEAN_FLAGS = new Set(["all", "clear", "rotate", "reset", "allow-remote", "json", "no-enter", "show", "changed", "reply", "board", "force", "close-terminal", "take", "other-tab"]);
 
 export const USAGE = `spectraweaver ${VERSION}: persistent terminals in the browser
 
@@ -16,8 +16,10 @@ Usage:
                         start the daemon and the server in the background
                         (the first run picks a free port from ${FIRST_PORT} and remembers it;
                         listening beyond localhost needs --allow-remote: see SECURITY.md)
-  spectraweaver down [--all]
+  spectraweaver down [--all [--force]]
                         stop the server; --all also stops the daemon, ending every session
+                        (refused from inside a SpectraWeaver terminal without --force: it is
+                        the person's to decide)
   spectraweaver status    show what is running
   spectraweaver autostart [on | off]
                         start SpectraWeaver when this host boots (a crontab @reboot line);
@@ -74,7 +76,9 @@ says so when the ID it is given is another tab's:
                         only a state entered after the wait began, as after a send. --board:
                         return too once a task of the board changes, not by this terminal, or
                         a task's terminal stops working while the task is in progress (when
-                        it stops, not while it stays stopped), and say what happened. After
+                        it stops, not while it stays stopped), and say what happened: also
+                        what happened since this terminal's last wait --board or board
+                        status, so nothing between two waits is lost. After
                         --timeout (30m by default; none waits for ever) it returns anyway,
                         with status 124 and how long each has been doing what it does: time
                         to look in
@@ -91,19 +95,30 @@ says so when the ID it is given is another tab's:
                         change a terminal's size; the program is told and redraws
   spectraweaver show ID   bring a terminal's window out, in front
   spectraweaver hide ID   put a terminal's window away (in a tab with a board); it keeps running
-  spectraweaver close ID  close a terminal, ending its program
+  spectraweaver close ID [--other-tab]
+                        close a terminal, ending its program; one of another tab than the
+                        command runs in is refused without --other-tab
 
 Task boards (for an agent coordinating others; \`spectraweaver board --help\` explains them):
   spectraweaver board set [FILE | -] [--force] [--tab NAME]
-                        show a tab's tasks and what each waits for as a graph, with the live
-                        state of the terminal working on each; a file older than the board
-                        that would undo a change made since is refused, unless --force
-  spectraweaver board update ID [--status S] [--note TEXT] [--ask QUESTION] [--tab NAME] ...
-                        change one task, or add it; --ask: a question, a worker's for its
-                        lead, the lead's for the person; --status done --close-terminal
-                        closes its terminal too
-  spectraweaver board rm ID [--close-terminal] | status | show [--since 30m] | clear [--tab NAME]
-                        remove a task; everything at a glance as text; the board as JSON
+                        replace a tab's board: its tasks and what each waits for, drawn as a
+                        graph with the live state of the terminal working on each. A file
+                        older than the board that would undo a change made since is refused,
+                        unless --force. The terminal that first sets it is its lead
+  spectraweaver board update TASK [--status S] [--note TEXT] [--ask QUESTION] [--tab NAME] ...
+                        change one task (or add one, given --title and --status); --ask: a
+                        question, a worker's for its lead, the lead's for the person;
+                        --status done --close-terminal closes its terminal too
+  spectraweaver board rm TASK [--close-terminal] [--tab NAME]
+                        remove a task
+  spectraweaver board status [--tab NAME]
+                        everything at a glance, as text
+  spectraweaver board show [--since 30m] [--tab NAME]
+                        the board as JSON
+  spectraweaver board lead [--take | ID] [--tab NAME]
+                        who keeps the board; --take: this terminal does from now on
+  spectraweaver board clear [--tab NAME]
+                        remove the board
   spectraweaver guide [lead | worker]
                         how to run a board well, for the coordinating agent and its workers
 

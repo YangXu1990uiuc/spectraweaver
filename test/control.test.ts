@@ -361,11 +361,17 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   await run(["board", "update", "T3", "--note", ""], undefined, asWorker);
   expect((await taskOf("T3"))?.note).toBeUndefined();
   // A task the board does not have is added, given its status.
-  expect((await run(["board", "update", "T5", "--status", "todo", "--title", "Docs", "--after", "T3,T4"], undefined, asLead)).out).toContain("5 tasks");
+  expect((await run(["board", "update", "T5", "--status", "todo", "--title", "Docs", "--after", "T3,T4"], undefined, asLead)).out).toBe(
+    "T5 added (todo); board of “Project”: 5 tasks: 1 done, 3 wip, 1 todo\n",
+  );
   expect(await taskOf("T5")).toEqual({ id: "T5", title: "Docs", status: "todo", after: ["T3", "T4"], updatedAt: expect.any(Number), updatedBy: lead });
   const unknown = await run(["board", "update", "T9", "--note", "x"], undefined, asLead);
   expect(unknown.code).toBe(1);
-  expect(unknown.err).toContain('there is no task "T9" on the board; give its status to add it');
+  expect(unknown.err).toContain('there is no task "T9" on the board (it has T1, T2, T3, T4, T5); to add one, give both --title and --status');
+  // A mistyped id with a status is no new task either: a worker marking "T33" done made one, and was named for it.
+  const mistyped = await run(["board", "update", "T33", "--status", "done"], undefined, asWorker);
+  expect([mistyped.code, mistyped.err]).toEqual([1, expect.stringContaining('there is no task "T33" on the board')]);
+  expect(await taskOf("T33")).toBeUndefined();
   const circle = await run(["board", "update", "T1", "--after", "T5"], undefined, asLead);
   expect(circle.err).toContain("the task was not changed: these tasks wait for each other in a circle");
   expect((await run(["board", "update", "T5"], undefined, asLead)).err).toContain("say what to change");
@@ -392,6 +398,35 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   const nothing = await run(["wait", "--board", "--timeout", "1s"], undefined, asLead);
   expect(nothing.code).toBe(124);
   expect(nothing.out).toContain(lead);
+  // It remembers what the lead last saw: what a worker changed between two waits, while the lead
+  // was busy with the last wake-up, is told when the next wait begins, and told once.
+  await run(["board", "update", "T3", "--note", "while the lead was busy"], undefined, asWorker);
+  const caughtUp = await run(["wait", "--board", "--timeout", "20s"], undefined, asLead);
+  expect(caughtUp.code).toBe(0);
+  expect(caughtUp.out).toMatch(
+    new RegExp(`^Since this terminal last looked at the board \\(\\d\\d:\\d\\d\\):\nT3 wip · by ${worker} \\(w1\\) · note: while the lead was busy\n$`),
+  );
+  expect((await run(["wait", "--board", "--timeout", "1s"], undefined, asLead)).code).toBe(124);
+  // board status shows the whole board: what it showed is not news to the next wait.
+  await run(["board", "update", "T3", "--note", "and again"], undefined, asWorker);
+  await run(["board", "status"], undefined, asLead);
+  expect((await run(["wait", "--board", "--timeout", "1s"], undefined, asLead)).code).toBe(124);
+
+  // The lead is the terminal that first set the board. A worker that sets it stays a worker, and
+  // is told; handing the board over is said in so many words, and asking who leads changes nothing.
+  const boardLead = async () => (await listing()).tabs.find((candidate) => candidate.id === tab.id)?.board?.lead;
+  const byWorker = await run(["board", "set", "-"], await cli("board", "show", "--tab", "Project"), asWorker);
+  expect(byWorker.code).toBe(0);
+  expect(byWorker.err).toContain(`warning: the board's lead stays terminal ${lead}; \`spectraweaver board lead --take\` makes this terminal its lead\n`);
+  expect(await boardLead()).toBe(lead);
+  expect((await run(["board", "lead"], undefined, asWorker)).out).toMatch(new RegExp(`^lead: terminal ${lead}: `));
+  expect(await boardLead()).toBe(lead);
+  expect((await run(["board", "lead", "--take"], undefined, asWorker)).out).toContain(`is terminal ${worker} now (this one)`);
+  expect(await boardLead()).toBe(worker);
+  expect((await run(["board", "lead", lead], undefined, asWorker)).out).toContain(`is terminal ${lead} now`);
+  expect(await boardLead()).toBe(lead);
+  expect((await run(["board", "lead", "ffffffff"], undefined, asLead)).err).toContain("the lead was not changed: there is no terminal ffffffff");
+  await run(["hide", worker], undefined, asLead); // as it was: taking the board brought its window out
   expect(nothing.out).toContain(worker);
 
   // The board names the terminals it gives tasks: ls (and their windows) show that, not banners.
@@ -428,6 +463,17 @@ test("a coordinating agent's board: pushed from its terminal, with its workers p
   const stalledOut = await stalledWait;
   expect(stalledOut.code).toBe(0);
   expect(stalledOut.out).toContain(`T6 in progress, but its terminal ${agentWorker} is no longer working: claude/fake-1 idle`);
+  // One that worked and stopped between two waits, which no wait saw at work: the next wait tells
+  // of it, from what the agent says of since when it has been idle.
+  await cli("send", agentWorker, "/busy");
+  await eventually(() => agentOf(agentWorker), (agent) => expectAgent(agent, { activity: "working" }), "the agent worker working again");
+  await cli("send", agentWorker, "done again, and the task still in progress");
+  await eventually(() => agentOf(agentWorker), (agent) => expectAgent(agent, { activity: "idle" }), "the agent worker idle again");
+  const missed = await run(["wait", "--board", "--timeout", "20s"], undefined, asLead);
+  expect(missed.code).toBe(0);
+  expect(missed.out).toContain(`T6 in progress, but its terminal ${agentWorker} is no longer working: claude/fake-1 idle`);
+  // Told once: it stays stopped, and the next wait says nothing of it.
+  expect((await run(["wait", "--board", "--timeout", "1s"], undefined, asLead)).code).toBe(124);
   await run(["board", "update", "T6", "--status", "done"], undefined, asLead);
   await cli("close", agentWorker);
 
@@ -619,7 +665,14 @@ test("ls from a terminal lists its own tab, and says how many it leaves out; --a
   expect((await run(["read", there])).err).toBe("");
   const sibling = (await run(["new", "--cwd", project], undefined, fromHere)).out.trim();
   expect((await run(["send", sibling, "--no-enter", "x"], undefined, fromHere)).err).toBe("");
-  const closed = await run(["close", there], undefined, fromHere);
+  // Closing ends what runs there, and a note after the fact came too late: refused, unless meant.
+  const refused = await run(["close", there], undefined, fromHere);
+  expect([refused.code, refused.err]).toEqual([
+    1,
+    `${there} is in tab "There", not in this terminal's tab "Here": not closed. If it is the one meant: spectraweaver close ${there} --other-tab\n`,
+  ]);
+  expect((await listing()).sessions.some((session) => session.id === there)).toBe(true);
+  const closed = await run(["close", there, "--other-tab"], undefined, fromHere);
   expect([closed.code, closed.err]).toEqual([0, note]);
   await cli("close", sibling);
 
@@ -627,6 +680,15 @@ test("ls from a terminal lists its own tab, and says how many it leaves out; --a
   const stray = await run(["new", "--cwd", project]);
   expect(stray.err).toMatch(/^note: created in the first tab, "[^"]+": this is not a SpectraWeaver terminal, whose tab it would join; --tab NAME says where\n$/);
   await cli("close", stray.out.trim());
+  // A tab name no tab has makes a tab, and says so: a mistyped name made one without a word.
+  const mistypedTab = await run(["new", "--tab", "Thre", "--cwd", project]);
+  expect(mistypedTab.err).toMatch(/^note: there was no tab "Thre": it was made\. The tabs before: .*"There"/);
+  await cli("close", mistypedTab.out.trim());
+  // Ending every terminal of every tab is not done on one word from inside one of them.
+  const endAll = await run(["down", "--all"], undefined, fromHere);
+  expect([endAll.code, endAll.out]).toEqual([1, ""]);
+  expect(endAll.err).toContain("That is the person's to decide: ask them.");
+  expect((await listing()).sessions.some((session) => session.id === here)).toBe(true);
   const placed = await run(["new", "--tab", "There", "--cwd", project]);
   expect(placed.err).toBe("");
   const other = placed.out.trim();

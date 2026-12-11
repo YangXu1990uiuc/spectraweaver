@@ -13,6 +13,7 @@ import { shellQuote } from "./server/agents.ts";
 import type { AgentReply } from "./server/control-api.ts";
 import { daemonCall, daemonHello, serverCall } from "./client.ts";
 import { type Paths, resolvePaths } from "./common/paths.ts";
+import { readMark, writeMark } from "./wait-mark.ts";
 import {
   type AgentStatus,
   type Alarm,
@@ -249,8 +250,11 @@ export async function cmdWait(args: string[]): Promise<void> {
   let before: Map<string, BoardTask> | undefined;
   let boardTab: string | undefined;
   let boardNow: Board | undefined;
-  /** With --board: the terminals of tasks in progress seen working since the wait began. */
+  /** With --board: the terminals of tasks in progress seen working, since the wait began or before it (the mark). */
   const busy = new Map<string, number | null>();
+  const self = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
+  /** Since when what a wait reports at once has been waiting to be told: the mark's time. */
+  let sinceMark: number | undefined;
   for (let first = true; ; first = false) {
     const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions");
     if (!listed) fail("wait asks the server what the agents are doing; start it with `spectraweaver up`");
@@ -273,10 +277,32 @@ export async function cmdWait(args: string[]): Promise<void> {
       boardTab = found.id;
       boardNow = board;
       const tasks = new Map((board?.tasks ?? []).map((task) => [task.id, task]));
-      if (before) boardChanges = taskChanges(before, tasks, board?.lead, sessions);
-      else before = tasks;
+      if (!before) {
+        // Not from now, but from what this terminal last saw of the board: what changed, and who
+        // stopped, while it was busy with the last wake-up is told first.
+        const mark = readMark(paths, self, found.id);
+        before = mark ? new Map(mark.tasks.map((task) => [task.id, task])) : tasks;
+        if (mark) {
+          sinceMark = mark.at;
+          for (const [id, since] of Object.entries(mark.busy)) busy.set(id, since);
+          // One that began and stopped in between was never seen at work: its agent says since when it stopped.
+          for (const task of board?.tasks ?? []) {
+            const session = task.status === "wip" && task.session && task.session !== self ? sessions.get(task.session) : undefined;
+            const since = session?.agent?.since;
+            if (session && since !== undefined && since > mark.at && !waitStates(session, now).has("working")) busy.set(session.id, since);
+          }
+        }
+      }
+      boardChanges = taskChanges(before, tasks, board?.lead, sessions);
       boardChanges.push(...stoppedWorking(board, sessions, busy, now));
+      if (first && boardChanges.length > 0 && sinceMark !== undefined) {
+        boardChanges.unshift(`Since this terminal last looked at the board (${localTime(sinceMark, now)}):`);
+      }
     }
+    /** What this terminal has now seen of the board: the next wait starts from it. */
+    const leaveMark = () => {
+      if (boardTab !== undefined) writeMark(paths, self, { tab: boardTab, at: now, tasks: boardNow?.tasks ?? [], busy: Object.fromEntries(busy) }, new Set(sessions.keys()));
+    };
     const tabs = new Map(listed.tabs.map((tab) => [tab.id, tab]));
     // A terminal closed meanwhile is gone from the list: it is named by its id.
     const show = (list: string[]) => {
@@ -288,6 +314,7 @@ export async function cmdWait(args: string[]): Promise<void> {
     if (boardChanges.length > 0 || terminalsDone) {
       for (const line of boardChanges) console.log(line);
       if (terminalsDone) show(reached);
+      leaveMark();
       return;
     }
     if (Date.now() >= deadline) {
@@ -312,10 +339,27 @@ export async function cmdWait(args: string[]): Promise<void> {
       }
       show(others);
       for (const line of askLines(boardNow)) console.log(line);
+      leaveMark();
       process.exit(WAIT_TIMED_OUT);
     }
     await Bun.sleep(Math.min(WAIT_POLL_MS, Math.max(0, deadline - Date.now())));
   }
+}
+
+/**
+ * Leaves the mark of a terminal that was just shown a tab's whole board (`board status`, `board
+ * show`): nothing up to now is news to its next `wait --board`.
+ */
+export function markSeen(paths: Paths, tab: TabView, sessions: readonly SessionView[], now: number): void {
+  const self = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
+  if (!self || !tab.board) return;
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const busy: Record<string, number | null> = {};
+  for (const task of tab.board.tasks) {
+    const session = task.status === "wip" && task.session && task.session !== self ? byId.get(task.session) : undefined;
+    if (session && waitStates(session, now).has("working")) busy[session.id] = null;
+  }
+  writeMark(paths, self, { tab: tab.id, at: now, tasks: tab.board.tasks, busy }, new Set(byId.keys()));
 }
 
 /**
@@ -478,7 +522,8 @@ export async function cmdWhoami(args: string[]): Promise<void> {
   const mine = tasks.map((task) => `${task.id} ${JSON.stringify(task.title)} (${STATUS_WORDS[task.status]})`);
   console.log(`board ${title}: ${mine.length > 0 ? `this terminal works on ${mine.join(", ")}` : "no task names this terminal"}`);
   if (lead) console.log(`its lead is terminal ${lead.id}, in ${lead.cwd}`);
-  else if (board.lead) console.log(`its lead was terminal ${board.lead}, which is closed`);
+  else if (board.lead) console.log(`its lead was terminal ${board.lead}, which is closed: nobody keeps this board (\`spectraweaver board lead --take\` makes this terminal its lead)`);
+  else console.log("it has no lead (it was set from outside any terminal; `spectraweaver board lead --take` makes this terminal its lead)");
 }
 
 /**
@@ -527,15 +572,36 @@ const STATUS_WORDS: Record<BoardTask["status"], string> = { todo: "to do", wip: 
  * Says, on standard error, when the terminal a command names is in another tab than the one the
  * command runs in: an agent that takes another tab's terminal for one of its own hears so.
  */
-export async function noteOtherTab(paths: Paths, id: string): Promise<SessionView | undefined> {
+export async function noteOtherTab(paths: Paths, id: string, refusal?: string): Promise<SessionView | undefined> {
   const own = process.env.SPECTRAWEAVER_SESSION_ID;
   const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions").catch(() => undefined);
   const target = listed?.sessions.find((session) => session.id === id);
   const mine = own ? listed?.sessions.find((session) => session.id === own)?.tab : undefined;
   if (!listed || !target || !mine || own === id || mine === target.tab) return target;
   const name = (tab: string) => JSON.stringify(listed.tabs.find((candidate) => candidate.id === tab)?.name ?? tab);
-  console.error(`note: ${id} is in tab ${name(target.tab)}, not in this terminal's tab ${name(mine)}`);
+  const where = `${id} is in tab ${name(target.tab)}, not in this terminal's tab ${name(mine)}`;
+  // What cannot be taken back is not done on a note: `refusal` says what was not, and how to mean it.
+  if (refusal) fail(`${where}: ${refusal}`);
+  console.error(`note: ${where}`);
   return target;
+}
+
+/**
+ * Says, on standard error, when a tab a command named did not exist and was made: a mistyped
+ * name made a tab without a word, and the terminal or board meant for another went there.
+ * `existed` is whether a tab had that name before the command (`tabNamed`).
+ */
+export function noteNewTab(name: string, existed: { found: boolean; names: string[] } | undefined): void {
+  if (!existed || existed.found) return;
+  console.error(`note: there was no tab ${JSON.stringify(name)}: it was made. The tabs before: ${existed.names.map((tab) => JSON.stringify(tab)).join(", ")}`);
+}
+
+/** Whether a tab has this name (or id) now, as the server finds one: whatever its case. */
+export async function tabNamed(paths: Paths, name: string): Promise<{ found: boolean; names: string[] } | undefined> {
+  const listed = await serverCall<Listing>(paths, "GET", "/api/v1/sessions").catch(() => undefined);
+  if (!listed) return undefined;
+  const wanted = name.replace(/\s+/g, " ").trim().toLowerCase();
+  return { found: listed.tabs.some((tab) => tab.id === name.trim() || tab.name.toLowerCase() === wanted), names: listed.tabs.map((tab) => tab.name) };
 }
 
 export async function cmdNew(args: string[]): Promise<void> {
@@ -570,9 +636,12 @@ export async function cmdNew(args: string[]): Promise<void> {
     taskPath = `/api/v1/board/task?tab=${encodeURIComponent(found.tab.id)}&id=${encodeURIComponent(taskId)}`;
     taskStatus = task.status;
   }
+  const named = flag(flags, "tab");
+  const existed = named === undefined ? undefined : await tabNamed(paths, named);
   const created = await serverCall<{ session: SessionView }>(paths, "POST", "/api/v1/sessions", request);
   if (created) {
     console.log(created.session.id);
+    if (named !== undefined) noteNewTab(named, existed);
     if (taskPath) {
       // Work on it has begun: a task still to do is in progress now.
       const patch = { session: created.session.id, ...(taskStatus === "todo" ? { status: "wip" } : {}) };
@@ -688,11 +757,15 @@ export async function cmdShowHide(args: string[], hidden: boolean): Promise<void
 }
 
 export async function cmdClose(args: string[]): Promise<void> {
-  const [id, extra] = parseFlags(args, []).rest;
-  if (!id || extra !== undefined) fail("usage: spectraweaver close ID");
+  const flags = parseFlags(args, ["other-tab"]);
+  const [id, extra] = flags.rest;
+  if (!id || extra !== undefined) fail("usage: spectraweaver close ID [--other-tab]");
   const paths = resolvePaths();
   await existing(paths, id);
-  await noteOtherTab(paths, id); // before it is gone
+  // Another tab's terminal is another coordinator's, and closing ends what runs in it: a note
+  // after the fact came too late. Refused, unless the command says it means that tab.
+  const meant = flag(flags, "other-tab") !== undefined;
+  await noteOtherTab(paths, id, meant ? undefined : `not closed. If it is the one meant: spectraweaver close ${id} --other-tab`);
   await daemonCall<null>(paths, { op: "close", session: id });
 }
 

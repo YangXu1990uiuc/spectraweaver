@@ -27,7 +27,7 @@ import {
   type TabView,
 } from "../common/protocol.ts";
 import { VERSION } from "../common/version.ts";
-import { ALARM_AFTER_TYPING_MS, alarmDue, alarmLine, parseAlarm } from "./alarm.ts";
+import { ALARM_AFTER_TYPING_MS, alarmDue, alarmLine, boardAtRest, parseAlarm } from "./alarm.ts";
 import { Replay } from "./replay.ts";
 import indexPage from "../web/index.html";
 import {
@@ -134,6 +134,20 @@ const HELD_TICK_MS = 100;
 const STATUS_EVERY_MS = 2000;
 /** The rows of a terminal's screen read to tell what its agent shows. */
 const STATUS_SCREEN_ROWS = 60;
+/** How long a look at the agents waits for the daemon to send a terminal's screen. */
+const STATUS_SCREEN_WAIT_MS = 3000;
+
+/** What a promise gives, or null if it fails or takes longer than `ms`. */
+function answeredWithin<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    const done = (value: T | null) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(done, () => done(null));
+  });
+}
 /** How far back "Resume a recent conversation" looks, and how many it lists. */
 const RECENT_CONVERSATIONS_MS = 14 * 24 * 3600_000;
 const RECENT_CONVERSATIONS_MAX = 60;
@@ -166,7 +180,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   const cookie = cookieName(instance.instanceId);
   const throttle = new LoginThrottle();
   const guard = new RequestGuard([...(options.allowHosts ?? []), ...boundHostAllowlist(options.host)]);
-  const meta = new MetaStore(options.paths.metaFile, (error) => log(`saving ${options.paths.metaFile} failed: ${error.message}`));
+  const meta = new MetaStore(options.paths.metaFile, log);
   const sessions = new Map<string, SessionInfo>();
   const clients = new Set<Client>();
   const fans = new Map<string, Fan>();
@@ -751,7 +765,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
 
   /** Gives a new terminal a lost one's place; the caller sends the terminal to browsers. */
   function adoptLost(sessionId: string, lostId: string): void {
-    if (meta.isLost(lostId)) meta.adopt(sessionId, lostId);
+    if (meta.isLost(lostId) && meta.adopt(sessionId, lostId)) broadcastTabs();
   }
 
   /** Conversations from the last two weeks that no terminal, live or lost, is on. */
@@ -834,6 +848,9 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       const due = alarmDue(alarm, statuses.get(id));
       if (due === undefined || now < due) continue;
       if (now - (typedAt.get(id) ?? 0) < ALARM_AFTER_TYPING_MS) continue;
+      // A lead whose board is finished has nothing to patrol: its alarm rests until a task is not done.
+      const board = meta.board(meta.tabOf(id));
+      if (board?.lead === id && boardAtRest(board)) continue;
       meta.setAlarm(id, { ...alarm, firedAt: now });
       daemon.request({ op: "input", session: id, data: alarmLine(alarm) });
       // Apart from the text, so the agent takes the Enter as a key press and not as part of a paste.
@@ -863,10 +880,10 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
             // A conversation noted for this very process; a new agent waits for the next note.
             const conversation = revival?.pid === running.pid ? revival.conversation : undefined;
             if (revival?.pid !== running.pid) unnoted = true;
+            // Given up on after a while: one request the daemon never answers would otherwise
+            // leave this look unfinished, and no status would change again.
             const screen = canRead
-              ? await daemon
-                  .call<ScreenText>({ op: "text", session: session.id, lines: STATUS_SCREEN_ROWS })
-                  .catch(() => null)
+              ? await answeredWithin(daemon.call<ScreenText>({ op: "text", session: session.id, lines: STATUS_SCREEN_ROWS }), STATUS_SCREEN_WAIT_MS)
               : null;
             status = statusReader.status(agent, running.pid, conversation, screen);
           }
@@ -899,6 +916,20 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   // ---- the command line's interface ------------------------------------------------------
 
   /** A tab by id or by name, whatever its case. */
+  /**
+   * What whoever set a board should know of its lead, when that is another terminal: the lead
+   * stays (a worker that set the board once became its lead unasked, and every open question
+   * changed hands), or it is gone and nobody keeps the board.
+   */
+  function leadNotes(board: Board, setter: string | undefined): string[] {
+    const lead = board.lead;
+    if (!lead || lead === setter) return [];
+    const take = setter ? "; `spectraweaver board lead --take` makes this terminal its lead" : "";
+    if (sessions.has(lead)) return setter ? [`the board's lead stays terminal ${lead}${take}`] : [];
+    if (meta.isLost(lead)) return [`the board's lead (terminal ${lead}) was lost when the daemon stopped: Restore in the browser brings it back`];
+    return [`the board's lead (terminal ${lead}) is closed${take}`];
+  }
+
   function findTab(nameOrId: string): TabView | undefined {
     // Cleaned as a stored name is, so a long name finds the tab it made.
     const name = cleanName(nameOrId);
@@ -979,9 +1010,12 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       // Checked before the tab is looked up, so a board with mistakes makes no tab.
       const now = Date.now();
       const pusher = lead && sessions.has(lead) ? lead : undefined;
-      const board = parseBoard(input, now, pusher);
-      // A file older than the board would undo what was changed since: refused, unless told to.
       const current = findTab(name)?.board;
+      // The lead is the terminal that first set the board, and stays it whoever sets the board
+      // later (a worker, a person in a plain shell) and even once it is closed: whose a question
+      // is hangs on it. `board lead` hands it over.
+      const board = parseBoard(input, now, current?.lead ?? pusher);
+      // A file older than the board would undo what was changed since: refused, unless told to.
       const undone = current && !force ? wouldUndo(board, current, (input as { version?: unknown } | null)?.version) : [];
       if (undone.length > 0) {
         throw new BoardError(
@@ -1000,7 +1034,20 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           ? [`task "${task.id}": there is no terminal ${task.session} (\`spectraweaver ls\` lists them)`]
           : [],
       );
+      warnings.push(...leadNotes(board, pusher));
       return { tab: meta.tabs().find((candidate) => candidate.id === tab)!, warnings };
+    },
+    setLead: (name, id) => {
+      const tab = findTab(name);
+      const current = tab?.board;
+      if (!tab || !current) throw new BoardError(`“${name}” has no board; \`spectraweaver board set\` makes one`);
+      if (!sessions.has(id)) throw new BoardError(`there is no terminal ${id} (\`spectraweaver ls\` lists them)`);
+      if (meta.tabOf(id) !== tab.id) throw new BoardError(`terminal ${id} is not in tab ${JSON.stringify(tab.name)}: a board's lead is a terminal of its tab`);
+      meta.setBoard(tab.id, { ...current, lead: id });
+      meta.setHidden(id, false);
+      broadcastSession(id);
+      broadcastTabs();
+      return { tab: meta.tabs().find((candidate) => candidate.id === tab.id)!, warnings: [] };
     },
     updateTask: (name, id, patch, by) => {
       const tab = findTab(name);
@@ -1008,8 +1055,18 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       if (!tab || !current) throw new BoardError(`“${name}” has no board; \`spectraweaver board set\` makes one`);
       const tasks: Array<Record<string, unknown>> = current.tasks.map((task) => ({ ...task }));
       let task = tasks.find((candidate) => candidate.id === id);
+      const added = !task;
       if (!task) {
-        if (patch.status === undefined) throw new BoardError(`there is no task "${id}" on the board; give its status to add it`);
+        // A mistyped id made a task of its own, marked done and claimed for the worker that
+        // mistyped it, and the answer read like any update's. A new task has a title.
+        const given = (field: string) => typeof patch[field] === "string" && (patch[field] as string).trim() !== "";
+        if (!given("status") || !given("title")) {
+          const has = current.tasks.map((candidate) => candidate.id);
+          throw new BoardError(
+            `there is no task "${id}" on the board (it has ${has.length > 0 ? has.slice(0, 40).join(", ") + (has.length > 40 ? ", …" : "") : "no tasks"}); ` +
+              "to add one, give both --title and --status",
+          );
+        }
         task = { id };
         tasks.push(task);
       }
@@ -1026,8 +1083,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
       if (claimed) task.session = by;
       // Checked as a whole, as a pushed board is: a new "after" may close a circle. The board keeps
       // when its lead last pushed it, which says whether the lead keeps up; the task gets its own stamp.
-      const lead = current.lead && sessions.has(current.lead) ? current.lead : undefined;
-      const board = parseBoard({ title: current.title, tasks }, current.updatedAt, lead);
+      const board = parseBoard({ title: current.title, tasks }, current.updatedAt, current.lead);
       const now = Date.now();
       board.version = nextVersion(current, now);
       stampTasks(board, current, now, by && sessions.has(by) ? by : undefined);
@@ -1039,7 +1095,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
           ? [`task "${id}": there is no terminal ${changed.session} (\`spectraweaver ls\` lists them)`]
           : [];
       if (claimed) warnings.push(`task "${id}" named no terminal: it names this one now (${by}), which marked it; --session ID says another`);
-      return { tab: meta.tabs().find((candidate) => candidate.id === tab.id)!, warnings };
+      return { tab: meta.tabs().find((candidate) => candidate.id === tab.id)!, warnings, ...(added ? { added: true } : {}) };
     },
     removeTask: (name, id) => {
       const tab = findTab(name);
@@ -1053,8 +1109,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
             `(\`spectraweaver board update ${waiting[0]} --after IDS\`, or --after "" for nothing)`,
         );
       }
-      const lead = current.lead && sessions.has(current.lead) ? current.lead : undefined;
-      const board = parseBoard({ title: current.title, tasks: current.tasks.filter((task) => task.id !== id) }, current.updatedAt, lead);
+      const board = parseBoard({ title: current.title, tasks: current.tasks.filter((task) => task.id !== id) }, current.updatedAt, current.lead);
       board.version = nextVersion(current, Date.now());
       stampTasks(board, current, Date.now(), undefined);
       meta.setBoard(tab.id, board);

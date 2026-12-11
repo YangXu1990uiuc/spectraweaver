@@ -346,6 +346,7 @@ test("a question for the person is part of what a task says, and the overview pu
   ] as unknown as SessionView[];
   expect(boardStatus(tab, sessions, NOW)).toEqual([
     `Login refactor (tab "Project"): 4 tasks: 1 done, 2 wip, 1 blocked`,
+    "lead: terminal lead0001: claude working",
     "",
     "Waiting for the person to decide:",
     "  T3 Login page: Keep the old page for a release?",
@@ -370,6 +371,10 @@ test("a question for the person is part of what a task says, and the overview pu
     "Terminals of this tab no task names:",
     "  terminal spare: shell  scratch",
   ]);
+  // A lead that is closed: nobody keeps the board, and the way to take it over is said.
+  expect(boardStatus(tab, sessions.slice(1), NOW)[1]).toBe(
+    "lead: terminal lead0001, which is closed: nobody keeps this board (`spectraweaver board lead --take` makes this terminal its lead)",
+  );
 });
 
 describe("what a board calls a terminal", () => {

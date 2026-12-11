@@ -3,7 +3,7 @@
 // Part of SpectraWeaver: https://github.com/YangXu1990uiuc/spectraweaver
 
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TILE_COLORS } from "../src/common/protocol.ts";
 import { MetaStore } from "../src/server/meta.ts";
@@ -176,6 +176,57 @@ test("a session missing from the same daemon was closed; from a new daemon, it w
   expect(meta.lostIds()).toEqual([]);
   expect(meta.banner("d")).toBe("auth refactor");
   expect(meta.colorOf("d", ["d"])).toBe(color);
+});
+
+test("a restored terminal takes the lost one's place on its tab's board", () => {
+  const { meta } = store();
+  const tab = meta.tabs()[0]!.id;
+  meta.setRevival("lead", { cwd: "/a", cols: 80, rows: 24 });
+  meta.setRevival("w1", { cwd: "/b", cols: 80, rows: 24 });
+  meta.reconcile(new Set(["lead", "w1", "w2"]), "daemon-1");
+  meta.setBoard(tab, {
+    updatedAt: 1,
+    lead: "lead",
+    tasks: [
+      { id: "T1", title: "one", status: "wip", session: "w1", ask: "which?", askBy: "w1", updatedBy: "w1" },
+      { id: "T2", title: "two", status: "wip", session: "w2", updatedBy: "lead" },
+    ],
+  });
+  // A reboot: both are lost, and come back under new ids. The board named them by the old ones:
+  // every task in progress read "terminal closed", and the lead's questions were nobody's.
+  meta.reconcile(new Set(), "daemon-2");
+  expect(meta.adopt("lead2", "lead")).toBe(true);
+  expect(meta.adopt("w1b", "w1")).toBe(true);
+  const board = meta.board(tab)!;
+  expect(board.lead).toBe("lead2");
+  expect(board.tasks).toEqual([
+    { id: "T1", title: "one", status: "wip", session: "w1b", ask: "which?", askBy: "w1b", updatedBy: "w1b" },
+    { id: "T2", title: "two", status: "wip", session: "w2", updatedBy: "lead2" },
+  ]);
+  // One no board names changes none.
+  meta.setRevival("other", { cwd: "/c", cols: 80, rows: 24 });
+  meta.reconcile(new Set(["other", "lead2", "w1b"]), "daemon-2");
+  meta.reconcile(new Set(["lead2", "w1b"]), "daemon-3");
+  expect(meta.adopt("other2", "other")).toBe(false);
+});
+
+test("a file that cannot be read is kept aside, not written over", () => {
+  const { paths, cleanup } = tempPaths();
+  cleanups.push(cleanup);
+  const file = join(paths.configDir, "..", "meta.json");
+  writeFileSync(file, '{"version": 2, "tabs": [{"id": "t1", "name": "Project", "board": {"tasks": [');
+  const said: string[] = [];
+  const meta = new MetaStore(file, (message) => said.push(message));
+  stores.push(meta);
+  // It holds the boards and what restores each terminal: starting fresh over it lost them at the next save.
+  expect(said).toHaveLength(1);
+  expect(said[0]).toMatch(/meta\.json could not be read \(.*\); it was kept as .*meta\.json\.unreadable-\d+, and the tabs start empty$/);
+  const aside = readdirSync(join(file, "..")).filter((name) => name.startsWith("meta.json.unreadable-"));
+  expect(aside).toHaveLength(1);
+  expect(readFileSync(join(file, "..", aside[0]!), "utf8")).toContain('"name": "Project"');
+  meta.setBanner("s1", "new");
+  meta.flush();
+  expect(readFileSync(join(file, "..", aside[0]!), "utf8")).toContain('"name": "Project"');
 });
 
 test("revival notes are written only when they change", async () => {

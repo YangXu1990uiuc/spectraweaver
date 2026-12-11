@@ -79,3 +79,35 @@ export function randomId(): string {
   crypto.getRandomValues(bytes);
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+
+/**
+ * Puts text on the clipboard: what a program sent with OSC 52 (Claude Code and Codex copy this
+ * way what you select with the mouse inside them), or what a menu copies. navigator.clipboard
+ * exists only on HTTPS and localhost. Elsewhere, a copy command still works shortly after a key
+ * press or click, which is when programs answer one (Ctrl+C after selecting, or releasing the
+ * mouse) and when a menu's entry is chosen. False if the browser allowed neither.
+ */
+export async function writeClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // For example, the page lost focus; try the copy command.
+    }
+  }
+  let copied = false;
+  const onCopy = (event: ClipboardEvent) => {
+    event.clipboardData?.setData("text/plain", text);
+    event.preventDefault();
+    event.stopImmediatePropagation(); // before xterm.js copies its own (empty) selection
+    copied = true;
+  };
+  window.addEventListener("copy", onCopy, { capture: true });
+  try {
+    document.execCommand("copy");
+  } finally {
+    window.removeEventListener("copy", onCopy, { capture: true });
+  }
+  return copied;
+}

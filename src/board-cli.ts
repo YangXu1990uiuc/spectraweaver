@@ -11,13 +11,13 @@ import { daemonCall, serverCall } from "./client.ts";
 import { type Paths, resolvePaths } from "./common/paths.ts";
 import { putBy, tasksOf } from "./common/board-terminals.ts";
 import { type Board, type BoardTask, type SessionView, TASK_STATUSES, type TabView, type TaskStatus } from "./common/protocol.ts";
-import { agentText, askLines, stalledHere, stateOf } from "./control.ts";
+import { agentText, askLines, markSeen, noteNewTab, stalledHere, stateOf, tabNamed } from "./control.ts";
 import { versionOf } from "./server/board.ts";
 import type { BoardResult } from "./server/control-api.ts";
 
 export const BOARD_HELP = `spectraweaver board: the task board of a tab
 
-A coordinating agent keeps it; SpectraWeaver only shows it. The board is a window in the tab:
+A coordinating agent, its lead, keeps it; SpectraWeaver shows it. The board is a window in the tab:
 the tasks and what each waits for as a graph, coloured by status, and on each task the live
 state of the terminal working on it (working, idle, waiting for approval, stopped and why). The
 person double-clicks a task to open its terminal. How tasks are split, where they are tracked
@@ -31,17 +31,24 @@ jobs, questions for the person, picking up after your context is cut. Have each 
                         replace the board with FILE, or with standard input: tasks left out
                         are gone. Refused when FILE is older than the board and would undo
                         a task changed since (--force replaces it anyway)
-  spectraweaver board update ID [--status S] [--note TEXT] [--ask QUESTION] [--title TEXT]
+  spectraweaver board update TASK [--status S] [--note TEXT] [--ask QUESTION] [--title TEXT]
                              [--after IDS] [--session ID] [--link URL] [--close-terminal]
                              [--tab NAME]
-                        change one task, or add it (with --status) if the board has no
-                        task ID; "" removes a field, IDS is comma-separated. A terminal
+                        change one task; "" removes a field, IDS is comma-separated. A
+                        TASK the board does not have is added, given both --title and
+                        --status (so a mistyped id is refused, not made a task). A terminal
                         other than the lead that marks a task naming no terminal (wip,
                         done, blocked) is taken to work on it: the task names it then.
                         --close-terminal, with --status done: its terminal is closed too
                         (unless another task not done names it, or it is the lead's)
-  spectraweaver board rm ID [--close-terminal] [--tab NAME]
+  spectraweaver board rm TASK [--close-terminal] [--tab NAME]
                         remove one task (not one another task waits for)
+  spectraweaver board lead [--take | ID] [--tab NAME]
+                        who keeps the board: the terminal that first set it, and it stays
+                        the lead whoever sets the board later. --take makes the terminal
+                        the command runs in the lead (ID: another one), for a lead that
+                        was closed and started again in a new terminal. Whose a question
+                        is hangs on it (see "ask" below)
   spectraweaver board status [--tab NAME]
                         everything at a glance, as text: what waits for the person and
                         what workers ask the lead; the tasks whose terminal stopped, with
@@ -56,7 +63,8 @@ jobs, questions for the person, picking up after your context is cut. Have each 
   spectraweaver board clear [--tab NAME]
                         remove the board
 
-Without --tab: the tab of the terminal the command runs in. A tab name no tab has makes a tab.
+Without --tab: the tab of the terminal the command runs in. board set with a tab name no tab
+has makes that tab, and says so.
 
 The board is JSON:
 
@@ -119,7 +127,8 @@ Workers' terminals (run from a terminal in the tab, they land in it):
                         stopped, exited), or with --board once a task of this tab's board
                         changes (not by you) or a task's terminal stops working while the
                         task is in progress (when it stops: one stopped already when the wait
-                        begins does not end it), and says what happened; after 30 minutes
+                        begins does not end it), and says what happened, starting with what
+                        happened since your last wait or board status; after 30 minutes
                         (--timeout) anyway, with status 124: time to look in. Run it with
                         your background run before you end a turn, or nothing wakes you
   spectraweaver send ID TEXT         type into a terminal: only to get a stopped agent going
@@ -133,8 +142,10 @@ export async function cmdBoard(args: string[]): Promise<void> {
     console.log(BOARD_HELP);
     return;
   }
-  if (!["set", "update", "rm", "show", "status", "clear"].includes(command)) fail(`unknown board command: ${command}\n\n${BOARD_HELP}`);
-  const known: Record<string, string[]> = { update: [...TASK_OPTIONS, "after", "close-terminal"], rm: ["close-terminal"], show: ["since"], set: ["force"] };
+  if (!["set", "update", "rm", "show", "status", "clear", "lead"].includes(command)) {
+    fail(`unknown board command: ${command} (set, update, rm, status, show, lead, clear; \`spectraweaver board --help\` explains them)`);
+  }
+  const known: Record<string, string[]> = { update: [...TASK_OPTIONS, "after", "close-terminal"], rm: ["close-terminal"], show: ["since"], set: ["force"], lead: ["take"] };
   const flags = parseFlags(rest, ["tab", ...(known[command] ?? [])]);
   const paths = resolvePaths();
   const tab = await boardTab(paths, flag(flags, "tab"));
@@ -146,7 +157,10 @@ export async function cmdBoard(args: string[]): Promise<void> {
       const board = parse(await boardText(file), file);
       const lead = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
       const force = flag(flags, "force") !== undefined;
+      const named = flag(flags, "tab");
+      const existed = named === undefined ? undefined : await tabNamed(paths, named);
       const result = needServer(await serverCall<BoardResult>(paths, "PUT", query, { board, lead, force }));
+      if (named !== undefined) noteNewTab(named, existed);
       for (const warning of result.warnings) console.error(`warning: ${warning}`);
       console.log(`board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
       return;
@@ -173,7 +187,7 @@ export async function cmdBoard(args: string[]): Promise<void> {
       if (typeof patch.ask === "string" && patch.ask.trim() && !task?.ask) {
         fail("the question was not stored: the server running is older than this command. Restart it: spectraweaver down && spectraweaver up");
       }
-      console.log(`${id} ${task?.status ?? ""}; board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
+      console.log(`${id} ${result.added ? `added (${task?.status ?? ""})` : (task?.status ?? "")}; board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
       if (closing) await closeTerminalOf(paths, result.tab.board!, id, task?.session);
       return;
     }
@@ -186,6 +200,27 @@ export async function cmdBoard(args: string[]): Promise<void> {
       const result = needServer(await serverCall<BoardResult>(paths, "DELETE", path));
       console.log(`${id} removed; board of “${result.tab.name}”: ${summary(result.tab.board!)}`);
       if (before) await closeTerminalOf(paths, result.tab.board!, id, before.tab.board?.tasks.find((task) => task.id === id)?.session);
+      return;
+    }
+    case "lead": {
+      // Who keeps the board; `--take` (this terminal) or an id hands it over. Never by itself:
+      // a command run to see who the lead is must not make its terminal the lead.
+      const [named, extra] = flags.rest;
+      const own = process.env.SPECTRAWEAVER_SESSION_ID || undefined;
+      const taking = flag(flags, "take") !== undefined;
+      if (extra !== undefined || (taking && named !== undefined)) fail("usage: spectraweaver board lead [--take | ID] [--tab NAME]");
+      if (taking && !own) fail("--take makes the terminal the command runs in the lead, and this is not a SpectraWeaver terminal: name one (board lead ID)");
+      const to = taking ? own : named;
+      if (to !== undefined) {
+        const path = `/api/v1/board/lead?tab=${encodeURIComponent(tab)}`;
+        const result = needServer(await serverCall<BoardResult>(paths, "PUT", path, { lead: to }));
+        console.log(`the lead of “${result.tab.name}”'s board is terminal ${to} now${to === own ? " (this one)" : ""}: the questions it puts are for the person, the others' for it`);
+        return;
+      }
+      const found = needServer(await serverCall<{ tab: TabView }>(paths, "GET", query));
+      if (!found.tab.board) fail(`“${found.tab.name}” has no board (\`spectraweaver board set\` makes one)`);
+      const listed = needServer(await serverCall<{ sessions: SessionView[] }>(paths, "GET", "/api/v1/sessions"));
+      console.log(leadLine(found.tab.board, new Map(listed.sessions.map((session) => [session.id, session])), Date.now()));
       return;
     }
     case "status": {
@@ -203,6 +238,8 @@ export async function cmdBoard(args: string[]): Promise<void> {
         if (reply?.text.trim()) replies.set(id, reply.text);
       }
       for (const line of boardStatus(found.tab, listed.sessions, now, replies)) console.log(line);
+      // It has seen the whole board now: its next `wait --board` starts from here.
+      markSeen(paths, found.tab, listed.sessions, now);
       return;
     }
     case "show": {
@@ -289,7 +326,7 @@ const TASK_OPTIONS = ["status", "note", "ask", "title", "session", "link"] as co
 export function boardStatus(tab: TabView, sessions: readonly SessionView[], now: number, replies: ReadonlyMap<string, string> = new Map()): string[] {
   const board = tab.board!;
   const byId = new Map(sessions.map((session) => [session.id, session]));
-  const lines = [`${board.title || `${tab.name} board`} (tab ${JSON.stringify(tab.name)}): ${summary(board)}`, ...askLines(board)];
+  const lines = [`${board.title || `${tab.name} board`} (tab ${JSON.stringify(tab.name)}): ${summary(board)}`, leadLine(board, byId, now), ...askLines(board)];
   const stalled = stalledOn(tab, sessions, now);
   if (stalled.length > 0) {
     lines.push("", "In progress, but their terminal is not working (nothing will go on with them unless someone acts):");
@@ -345,6 +382,19 @@ export function boardStatus(tab: TabView, sessions: readonly SessionView[], now:
     for (const session of others) lines.push(`  ${terminalText(session.id, byId, now)}${session.banner ? `  ${session.banner}` : ""}`);
   }
   return lines;
+}
+
+/**
+ * Who keeps the board: "lead: terminal 3f2a9c1d (this one): claude working". A lead that is
+ * closed is said to be, with the way to take the board over: whose an open question is hangs on
+ * who the lead is, and nobody wakes for a board no terminal keeps.
+ */
+export function leadLine(board: Board, sessions: ReadonlyMap<string, SessionView>, now: number): string {
+  const own = process.env.SPECTRAWEAVER_SESSION_ID;
+  const take = "`spectraweaver board lead --take` makes this terminal its lead";
+  if (!board.lead) return `lead: none (the board was set from outside any terminal; ${take})`;
+  if (!sessions.has(board.lead)) return `lead: terminal ${board.lead}, which is closed: nobody keeps this board (${take})`;
+  return `lead: ${terminalText(board.lead, sessions, now).replace(":", board.lead === own ? " (this one):" : ":")}`;
 }
 
 /** "terminal 3f2a9c1d: claude working 12m: a shell in background"; one that is gone says so. */

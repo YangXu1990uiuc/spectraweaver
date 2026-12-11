@@ -288,8 +288,16 @@ async function cmdUp(args: string[]): Promise<void> {
 }
 
 async function cmdDown(args: string[]): Promise<void> {
-  const flags = parseFlags(args, ["all"]);
+  const flags = parseFlags(args, ["all", "force"]);
   noArguments(flags, "down");
+  // Run in one of its own terminals, by an agent as likely as by a person: ending every terminal
+  // of every tab, and all that runs in them, is not done on one word.
+  if (flag(flags, "all") && process.env.SPECTRAWEAVER_SESSION_ID && !flag(flags, "force")) {
+    fail(
+      "`down --all` ends every terminal of every tab, this one too, and whatever runs in them. That is the person's to decide: ask them.\n" +
+        "`spectraweaver down` alone stops only the server and ends no terminal. `down --all --force` goes ahead.",
+    );
+  }
   const paths = resolvePaths();
   const server = await verifiedServer(paths);
   if (server) {
